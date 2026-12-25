@@ -13,6 +13,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import statistics
 import sys
 import time
@@ -21,6 +22,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from decimal import Decimal, ROUND_CEILING, ROUND_DOWN, ROUND_HALF_UP
 from typing import Any, Iterable, Optional
 
@@ -46,10 +48,96 @@ TAKE_PROFIT_R = Decimal("1.8")
 
 
 class BinanceError(RuntimeError):
-    def __init__(self, message: str, code: Optional[int] = None, status: Optional[int] = None):
+    def __init__(self, message: str, code: Optional[int] = None, status: Optional[int] = None,
+                 retry_after_seconds: Optional[int] = None,
+                 banned_until: Optional[str] = None):
         super().__init__(message)
         self.code = code
         self.status = status
+        self.retry_after_seconds = retry_after_seconds
+        self.banned_until = banned_until
+
+
+# Tetos de segurança para o backoff 429/418 (bans da Binance vão de
+# minutos a ~3 dias). Sem informação da Binance, esperamos um mínimo
+# conservador em vez de martelar a API a cada 5 minutos.
+MAX_BACKOFF_SECONDS = 3 * 24 * 3600 + 3600
+DEFAULT_BACKOFF_SECONDS = {429: 60, 418: 15 * 60}
+
+
+def _iso_utc(epoch_seconds: float) -> str:
+    return datetime.fromtimestamp(epoch_seconds, tz=timezone.utc).isoformat(timespec="seconds")
+
+
+def parse_retry_after(value: Optional[str], now_epoch: Optional[float] = None) -> Optional[int]:
+    """Retry-After pode vir em segundos ou como data HTTP. None se inválido."""
+    if not value:
+        return None
+    value = value.strip()
+    if value.isdigit():
+        return min(int(value), MAX_BACKOFF_SECONDS)
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    now = time.time() if now_epoch is None else now_epoch
+    return max(0, min(int(when.timestamp() - now), MAX_BACKOFF_SECONDS))
+
+
+def parse_banned_until(message: str, now_epoch: Optional[float] = None) -> Optional[float]:
+    """Extrai o fim do ban da mensagem da Binance, se houver.
+
+    Formatos conhecidos: "IP banned until 1735689600000" (ms) ou em
+    segundos. Só devolve timestamps plausíveis (futuro próximo), para
+    nunca expor número estranho vindo do corpo do erro.
+    """
+    if not message:
+        return None
+    now = time.time() if now_epoch is None else now_epoch
+    match = re.search(r"banned until\s+(\d{10,16})", message, re.IGNORECASE)
+    if match:
+        raw = int(match.group(1))
+        epoch = raw / 1000.0 if raw > 10_000_000_000 else float(raw)
+        if now - 60 <= epoch <= now + MAX_BACKOFF_SECONDS:
+            return epoch
+        return None
+    match = re.search(
+        r"banned until\s+(\d{4}-\d{2}-\d{2}[T ][0-9:]{8}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)",
+        message, re.IGNORECASE)
+    if match:
+        try:
+            when = datetime.fromisoformat(match.group(1).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        epoch = when.timestamp()
+        if now - 60 <= epoch <= now + MAX_BACKOFF_SECONDS:
+            return epoch
+    return None
+
+
+def rate_limit_backoff(status: int, headers: Any, message: str,
+                       now_epoch: Optional[float] = None) -> tuple[int, str]:
+    """Calcula (retry_after_seconds, banned_until_iso) para HTTP 429/418."""
+    now = time.time() if now_epoch is None else now_epoch
+    retry_after = None
+    if headers is not None:
+        try:
+            retry_after = parse_retry_after(headers.get("Retry-After"), now)
+        except Exception:
+            retry_after = None
+    banned_epoch = parse_banned_until(message, now)
+    if banned_epoch is not None:
+        retry_after = max(retry_after or 0, int(banned_epoch - now))
+    if not retry_after:
+        retry_after = DEFAULT_BACKOFF_SECONDS.get(status, 60)
+    retry_after = max(1, min(int(retry_after), MAX_BACKOFF_SECONDS))
+    return retry_after, _iso_utc(now + retry_after)
 
 
 class UncertainWriteError(BinanceError):
@@ -289,6 +377,17 @@ class BinanceClient:
                 message = str(parsed.get("msg") or message)
             except Exception:
                 pass
+            if exc.code in (429, 418):
+                # Rate limit/ban de IP: não ecoa o corpo do erro (pode
+                # conter IP); expõe só quanto esperar e até quando.
+                retry_after, banned_until = rate_limit_backoff(
+                    exc.code, getattr(exc, "headers", None), message)
+                raise BinanceError(
+                    f"Binance HTTP {exc.code} código {code}: limite de pedidos/ban "
+                    f"temporário do IP; aguardar {retry_after}s (até {banned_until}).",
+                    code, exc.code,
+                    retry_after_seconds=retry_after,
+                    banned_until=banned_until) from None
             # Nunca ecoa query/assinatura; só código e mensagem da Binance.
             raise BinanceError(f"Binance HTTP {exc.code} código {code}: {message}", code, exc.code) from None
         except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
@@ -634,6 +733,10 @@ def optional_float(client: BinanceClient, path: str, params: dict[str, Any], key
         data = client.public_get(path, params)
         row = data[-1] if isinstance(data, list) and data else data
         return float(row[key]) if isinstance(row, dict) and row.get(key) is not None else None
+    except BinanceError as exc:
+        if exc.status in (418, 429, 451):
+            raise
+        return None
     except Exception:
         return None
 
@@ -648,6 +751,10 @@ def derivatives_context(client: BinanceClient, symbol: str) -> tuple[Optional[fl
             last = float(rows[-1].get("sumOpenInterestValue") or rows[-1].get("sumOpenInterest") or 0)
             if first > 0:
                 oi_change = (last / first - 1) * 100
+    except BinanceError as exc:
+        if exc.status in (418, 429, 451):
+            raise
+        oi_change = None
     except Exception:
         oi_change = None
     long_short = optional_float(
@@ -673,6 +780,10 @@ def scan_market(client: BinanceClient, deep_limit: int = 28) -> tuple[list[Oppor
             views = fetch_views(client, bench)
             if views:
                 regime += sum(v.trend for v in views.values()) / len(views)
+        except BinanceError as exc:
+            if exc.status in (418, 429, 451):
+                raise
+            notes.append(f"Regime {bench} indisponível: {exc}")
         except Exception as exc:
             notes.append(f"Regime {bench} indisponível: {exc}")
     regime = clamp(regime / 2.0, -1, 1)
@@ -707,6 +818,11 @@ def scan_market(client: BinanceClient, deep_limit: int = 28) -> tuple[list[Oppor
         spread = (ask - bid) / ((ask + bid) / 2) if bid > 0 and ask > bid else 1.0
         try:
             views = fetch_views(client, symbol)
+        except BinanceError as exc:
+            if exc.status in (418, 429, 451):
+                raise
+            notes.append(f"{symbol}: klines indisponíveis ({exc}).")
+            continue
         except Exception as exc:
             notes.append(f"{symbol}: klines indisponíveis ({exc}).")
             continue
@@ -1112,6 +1228,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         return run_scan(client, trading_enabled)
     except BinanceError as exc:
         print(f"Erro controlado: {exc}", file=sys.stderr)
+        if exc.status in (429, 418):
+            print("HTTP 429/418 = limite de pedidos/ban temporário do IP deste "
+                  "servidor (IP compartilhado pode já vir bloqueado). O robô "
+                  "aguarda o backoff antes de tentar de novo; não force "
+                  "execuções seguidas.", file=sys.stderr)
         if exc.status == 451:
             print("HTTP 451 = a Binance recusou o IP/localização deste servidor. "
                   "Isso pode acontecer em runners do GitHub. Não use VPN/proxy para "

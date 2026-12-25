@@ -1,6 +1,7 @@
-# Blueprint do Render — web service gratuito em Singapore.
-# Singapore é a região escolhida porque o runner do GitHub Actions
-# recebeu Binance HTTP 451 (localização restrita). Sem VPN/proxy.
+# Blueprint do Render — dois web services gratuitos: Singapore
+# (principal) e Frankfurt (teste). O runner do GitHub Actions recebeu
+# Binance HTTP 451 e o IP compartilhado de Singapore recebeu HTTP 418
+# no primeiro scan real. Sem VPN/proxy.
 # Valores com sync: false são pedidos no painel do Render na criação
 # do Blueprint e nunca ficam neste repositório público.
 services:
@@ -9,6 +10,30 @@ services:
     runtime: python
     plan: free
     region: singapore
+    branch: main
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py
+    healthCheckPath: /health
+    envVars:
+      - key: TRADING_ENABLED
+        value: "false"
+      - key: RUN_TOKEN
+        sync: false
+      - key: BINANCE_API_KEY
+        sync: false
+      - key: BINANCE_PRIVATE_KEY
+        sync: false
+  # Serviço de TESTE em Frankfurt: o IP compartilhado de Singapore
+  # recebeu Binance HTTP 418 (ban temporário) no primeiro scan real.
+  # Frankfurt pode funcionar ou não (418/451 também são possíveis);
+  # é só um executor alternativo para testar uma vez, com trading
+  # desligado. O workflow do GitHub continua desativado até o teste
+  # manual decidir qual URL usar.
+  - type: web
+    name: escritorio-trade-bot-fra
+    runtime: python
+    plan: free
+    region: frankfurt
     branch: main
     buildCommand: pip install -r requirements.txt
     startCommand: python server.py

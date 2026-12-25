@@ -97,3 +97,75 @@ class ServerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BackoffServerTests(unittest.TestCase):
+    """429/418 da Binance: /run recusado até o backoff acabar."""
+
+    def setUp(self):
+        self.now = [1_767_000_000.0]
+        self.scan_calls = 0
+
+        def banned_scan():
+            self.scan_calls += 1
+            raise server.bot.BinanceError(
+                "limite", code=-1003, status=418,
+                retry_after_seconds=900,
+                banned_until="2025-12-25T23:50:00+00:00")
+
+        self.runner = server.ScanRunner(scan_fn=banned_scan,
+                                        clock=lambda: self.now[0])
+        handler = server.make_handler(self.runner, token_getter=lambda: TOKEN)
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def request(self, method, path, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request(method, path, headers=headers or {})
+        resp = conn.getresponse()
+        body = json.loads(resp.read().decode() or "{}")
+        conn.close()
+        return resp.status, body
+
+    def wait_backoff(self):
+        for _ in range(100):
+            _, status = self.request("GET", "/status")
+            if status["state"] == "backoff":
+                return status
+            time.sleep(0.05)
+        self.fail("backoff não entrou")
+
+    def test_418_sets_backoff_and_blocks_new_scans(self):
+        code, _ = self.request("POST", "/run", {"X-Run-Token": TOKEN})
+        self.assertEqual(code, 202)
+        status = self.wait_backoff()
+        self.assertEqual(status["last_result"]["outcome"], "binance_http_418")
+        self.assertEqual(status["last_result"]["retry_after_seconds"], 900)
+        self.assertEqual(status["last_result"]["banned_until"],
+                         "2025-12-25T23:50:00+00:00")
+        self.assertEqual(status["retry_after_seconds"], 900)
+        self.assertIsNotNone(status["backoff_until"])
+        self.assertNotIn(TOKEN, json.dumps(status))
+
+        # Novo /run durante o backoff: recusado sem chamar o scan.
+        code, body = self.request("POST", "/run", {"X-Run-Token": TOKEN})
+        self.assertEqual(code, 429)
+        self.assertEqual(body["error"], "binance_backoff")
+        self.assertEqual(body["retry_after_seconds"], 900)
+        self.assertEqual(self.scan_calls, 1)
+
+        # Depois do prazo, volta a aceitar.
+        self.now[0] += 901
+        _, status = self.request("GET", "/status")
+        self.assertEqual(status["state"], "idle")
+        self.assertIsNone(status["retry_after_seconds"])
+        code, _ = self.request("POST", "/run", {"X-Run-Token": TOKEN})
+        self.assertEqual(code, 202)
+        self.wait_backoff()
+        self.assertEqual(self.scan_calls, 2)

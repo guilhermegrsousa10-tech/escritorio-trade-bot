@@ -23,8 +23,12 @@ from typing import Any, Callable, Optional
 import bot
 
 
+def _iso(epoch_seconds: float) -> str:
+    return datetime.fromtimestamp(epoch_seconds, tz=timezone.utc).isoformat(timespec="seconds")
+
+
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return _iso(time.time())
 
 
 def default_scan() -> int:
@@ -40,36 +44,78 @@ def default_scan() -> int:
 class ScanRunner:
     """Garante no máximo um scan por vez e guarda um resumo redigido."""
 
-    def __init__(self, scan_fn: Callable[[], int] = default_scan):
+    def __init__(self, scan_fn: Callable[[], int] = default_scan,
+                 clock: Callable[[], float] = time.time):
         self._scan_fn = scan_fn
+        self._clock = clock
         self._run_lock = threading.Lock()
         self._state_lock = threading.Lock()
+        # Backoff 429/418 só em memória: reinício/deploy do Render zera.
+        # Enquanto ativo, /run é recusado sem chamar a Binance.
+        self._backoff_until_epoch: Optional[float] = None
         self._state: dict[str, Any] = {
             "state": "idle",
             "last_started_at": None,
             "last_finished_at": None,
             "last_result": None,
+            "backoff_until": None,
+            "retry_after_seconds": None,
         }
+
+    def _backoff_remaining(self) -> Optional[int]:
+        if self._backoff_until_epoch is None:
+            return None
+        remaining = int(self._backoff_until_epoch - self._clock())
+        return remaining if remaining > 0 else None
 
     def status(self) -> dict[str, Any]:
         with self._state_lock:
-            return json.loads(json.dumps(self._state))
+            snapshot = json.loads(json.dumps(self._state))
+            remaining = self._backoff_remaining()
+            if remaining is None:
+                snapshot["backoff_until"] = None
+                snapshot["retry_after_seconds"] = None
+                if snapshot["state"] == "backoff":
+                    snapshot["state"] = "idle"
+            else:
+                snapshot["backoff_until"] = _iso(self._backoff_until_epoch)
+                snapshot["retry_after_seconds"] = remaining
+                if snapshot["state"] != "running":
+                    snapshot["state"] = "backoff"
+            return snapshot
 
-    def try_start(self) -> bool:
-        """Inicia o scan em thread. False se já houver um rodando."""
+    def try_start(self) -> tuple[bool, Optional[str], Optional[int]]:
+        """Inicia o scan em thread.
+
+        Retorna (iniciou, motivo_recusa, retry_after_seconds). Motivos:
+        "already_running" ou "binance_backoff" (429/418 ainda ativo).
+        """
+        with self._state_lock:
+            remaining = self._backoff_remaining()
+            if remaining is not None:
+                return False, "binance_backoff", remaining
         if not self._run_lock.acquire(blocking=False):
-            return False
+            return False, "already_running", None
+        # Reconfere após pegar o lock (outro scan pode ter acabado de
+        # registrar um backoff entre a checagem e o lock).
+        with self._state_lock:
+            remaining = self._backoff_remaining()
+        if remaining is not None:
+            self._run_lock.release()
+            return False, "binance_backoff", remaining
         thread = threading.Thread(target=self._run, name="scan", daemon=True)
         thread.start()
-        return True
+        return True, None, None
 
     def _run(self) -> None:
         started = time.monotonic()
         with self._state_lock:
             self._state["state"] = "running"
-            self._state["last_started_at"] = _now_iso()
+            self._state["last_started_at"] = _iso(self._clock())
         outcome = "ok"
         ok = True
+        retry_after: Optional[int] = None
+        banned_until: Optional[str] = None
         try:
             code = self._scan_fn()
             if code != 0:
@@ -78,20 +124,35 @@ class ScanRunner:
         except bot.BinanceError as exc:
             ok = False
             outcome = f"binance_http_{exc.status}" if exc.status else "binance_error"
+            if exc.status in (429, 418):
+                retry_after = exc.retry_after_seconds or bot.DEFAULT_BACKOFF_SECONDS[exc.status]
+                banned_until = exc.banned_until or _iso(self._clock() + retry_after)
         except Exception as exc:  # nunca vaza mensagem/secret no status
             ok = False
             outcome = f"error_{type(exc).__name__}"
         finally:
             duration = round(time.monotonic() - started, 1)
             with self._state_lock:
-                self._state["state"] = "idle"
-                self._state["last_finished_at"] = _now_iso()
-                self._state["last_result"] = {
+                if retry_after:
+                    self._backoff_until_epoch = self._clock() + retry_after
+                    self._state["state"] = "backoff"
+                    self._state["backoff_until"] = _iso(self._backoff_until_epoch)
+                    self._state["retry_after_seconds"] = retry_after
+                else:
+                    self._state["state"] = "idle"
+                self._state["last_finished_at"] = _iso(self._clock())
+                result: dict[str, Any] = {
                     "ok": ok,
                     "outcome": outcome,
                     "duration_seconds": duration,
                 }
-            print(f"scan finished ok={ok} outcome={outcome} duration={duration}s",
+                if retry_after:
+                    result["retry_after_seconds"] = retry_after
+                    result["banned_until"] = banned_until
+                self._state["last_result"] = result
+            extra = (f" retry_after_seconds={retry_after} banned_until={banned_until}"
+                     if retry_after else "")
+            print(f"scan finished ok={ok} outcome={outcome} duration={duration}s{extra}",
                   file=sys.stderr, flush=True)
             self._run_lock.release()
 
@@ -132,8 +193,16 @@ def make_handler(runner: ScanRunner,
             if not hmac.compare_digest(provided.encode(), expected.encode()):
                 self._send_json(401, {"error": "unauthorized"})
                 return
-            if runner.try_start():
+            started, reason, retry_after = runner.try_start()
+            if started:
                 self._send_json(202, {"status": "started"})
+            elif reason == "binance_backoff":
+                status = runner.status()
+                self._send_json(429, {
+                    "error": "binance_backoff",
+                    "retry_after_seconds": retry_after,
+                    "banned_until": status.get("backoff_until"),
+                })
             else:
                 self._send_json(409, {"error": "already_running"})
 

@@ -112,3 +112,59 @@ class ScoreTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RateLimitBackoffTests(unittest.TestCase):
+    NOW = 1_767_000_000.0  # instante fixo p/ testes determinísticos
+
+    def test_parse_retry_after_seconds_and_http_date(self):
+        self.assertEqual(bot.parse_retry_after("120", self.NOW), 120)
+        self.assertIsNone(bot.parse_retry_after(None, self.NOW))
+        self.assertIsNone(bot.parse_retry_after("lixo", self.NOW))
+        from email.utils import formatdate
+        header = formatdate(self.NOW + 300, usegmt=True)
+        self.assertEqual(bot.parse_retry_after(header, self.NOW), 300)
+
+    def test_parse_banned_until_ms_and_seconds(self):
+        msg = "Way too many requests; IP banned until %d. Please use websocket" % int((self.NOW + 900) * 1000)
+        self.assertAlmostEqual(bot.parse_banned_until(msg, self.NOW), self.NOW + 900, places=3)
+        msg_s = "IP banned until %d" % int(self.NOW + 600)
+        self.assertEqual(bot.parse_banned_until(msg_s, self.NOW), self.NOW + 600)
+        self.assertIsNone(bot.parse_banned_until("sem ban aqui", self.NOW))
+        # Timestamp absurdo (longe demais) é ignorado.
+        self.assertIsNone(bot.parse_banned_until("IP banned until 9999999999999", self.NOW))
+
+    def test_backoff_prefers_longest_signal_and_defaults(self):
+        retry, until = bot.rate_limit_backoff(
+            418, {"Retry-After": "60"},
+            "IP banned until %d" % int((self.NOW + 1800) * 1000), self.NOW)
+        self.assertEqual(retry, 1800)
+        self.assertTrue(until.endswith("+00:00"))
+        retry, _ = bot.rate_limit_backoff(418, {}, "sem detalhe", self.NOW)
+        self.assertEqual(retry, 15 * 60)
+        retry, _ = bot.rate_limit_backoff(429, None, "", self.NOW)
+        self.assertEqual(retry, 60)
+
+    def test_http_418_error_is_sanitized_with_backoff(self):
+        import io
+        import json as json_mod
+        import urllib.error
+        from unittest import mock
+
+        body = json_mod.dumps({
+            "code": -1003,
+            "msg": "Way too many requests; IP banned until %d." % int((bot.time.time() + 1200) * 1000),
+        }).encode()
+        http_error = urllib.error.HTTPError(
+            "https://fapi.binance.com/fapi/v1/time", 418, "I'm a teapot",
+            {"Retry-After": "30"}, io.BytesIO(body))
+        client = bot.BinanceClient()
+        with mock.patch("urllib.request.urlopen", side_effect=http_error):
+            with self.assertRaises(bot.BinanceError) as ctx:
+                client.public_get("/fapi/v1/time")
+        exc = ctx.exception
+        self.assertEqual(exc.status, 418)
+        self.assertGreaterEqual(exc.retry_after_seconds, 1100)
+        self.assertIsNotNone(exc.banned_until)
+        # Corpo cru da Binance não vaza na mensagem.
+        self.assertNotIn("Way too many", str(exc))

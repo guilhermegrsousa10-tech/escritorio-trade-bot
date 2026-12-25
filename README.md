@@ -9,11 +9,46 @@ O primeiro teste real rodando direto no **GitHub Actions** retornou
 **Binance HTTP 451**: a Binance recusou o IP/localização do servidor do
 GitHub. Sem VPN/proxy para burlar restrição, o desenho mudou:
 
-- **Render (Singapore, plano free)** executa o robô de verdade
-  (`server.py` + `render.yaml` neste repositório).
+- **Render (plano free)** executa o robô de verdade
+  (`server.py` + `render.yaml` neste repositório). O Blueprint define
+  **dois** serviços iguais, só muda a região:
+  - `escritorio-trade-bot` em **Singapore** (principal);
+  - `escritorio-trade-bot-fra` em **Frankfurt** (teste, ver abaixo).
 - **GitHub Actions** só serve de despertador: a cada **5 minutos** ele
   chama `POST /run` no Render com um token secreto no header
   `X-Run-Token`. Quem fala com a Binance é o Render.
+
+### O que aconteceu no primeiro teste real (25/12/2026)
+
+O serviço de Singapore subiu (**Live**, plano **Free**), o GitHub
+acordou ele (workflow verde), mas o primeiro scan retornou
+**Binance HTTP 418**: o IP compartilhado do Render em Singapore já
+estava temporariamente banido pela Binance por excesso de pedidos
+(o limite é por IP, e o IP é dividido com outros usuários). Não foi
+erro da conta nem do token, e nenhuma ordem foi enviada. O workflow
+do GitHub foi **desativado** para não ficar chamando durante o ban.
+
+Por isso o Blueprint ganhou o serviço de teste em **Frankfurt**
+(`escritorio-trade-bot-fra`, também **Free**, trading desligado).
+Frankfurt **pode ou não** funcionar — o IP de lá também pode receber
+418, e a região também pode receber 451. É um teste, não uma garantia.
+
+### Backoff automático em HTTP 429/418
+
+Se a Binance responder **429** (limite de pedidos) ou **418** (ban
+temporário do IP), o robô:
+
+- lê o header `Retry-After` e/ou o "banned until" da mensagem, quando
+  a Binance informa; sem informação, espera um mínimo conservador
+  (60s no 429, 15 min no 418);
+- expõe só `retry_after_seconds` e `banned_until` no `/status` e nos
+  logs — nunca IP, saldo, secret ou dados da conta;
+- **recusa novos scans** até o prazo acabar: `POST /run` responde
+  `429 {"error": "binance_backoff", ...}` e o `/status` mostra
+  `state: "backoff"`, sem chamar a Binance de novo;
+- guarda esse prazo **só na memória**: reinício ou novo deploy do
+  Render zera o backoff (por isso o workflow fica desativado até o
+  teste manual decidir a região).
 - `GET /health` responde só `{"status": "ok"}` e `GET /status` mostra
   apenas estado, horários e um resumo redigido do último scan — nunca
   saldo, secrets ou IDs de ordens.
@@ -81,24 +116,46 @@ Permissões da chave na Binance: **leitura + Futuros ligados**;
 1. Criar conta gratuita no Render e entrar no painel.
 2. **New → Blueprint** e conectar este repositório
    (`escritorio-trade-bot`, branch `main`). O Render lê o `render.yaml`
-   sozinho: web service Python, plano **free**, região **Singapore**.
-3. Quando ele pedir as variáveis `sync: false`:
-   - `RUN_TOKEN`: inventar uma senha longa e aleatória e guardar num
-     lugar seguro (ela será usada também no GitHub). Não mandar no chat.
-   - `BINANCE_API_KEY` e `BINANCE_PRIVATE_KEY`: podem ficar vazias
-     neste primeiro deploy, se o painel permitir — o robô só analisa
-     sem operar. Elas entram depois, na aba **Environment** do serviço.
-4. Confirmar/Apply e esperar o deploy terminar. Conferir se o plano
-   ficou **Free** e a região **Singapore** antes de confirmar.
-5. Abrir a URL do serviço + `/health` no navegador: tem que responder
-   `{"status": "ok"}`. Depois abrir `/status` para ver o estado.
+   sozinho e cria os dois web services Python do plano **free**:
+   Singapore (`escritorio-trade-bot`) e Frankfurt
+   (`escritorio-trade-bot-fra`).
+3. Quando ele pedir as variáveis `sync: false` de cada serviço:
+   - `RUN_TOKEN`: usar **o mesmo valor** nos dois serviços (é o mesmo
+     que está no secret do GitHub). Não mandar no chat.
+   - `BINANCE_API_KEY` e `BINANCE_PRIVATE_KEY`: deixar **em branco**
+     por enquanto — o robô só analisa, sem operar. Elas entram depois,
+     na aba **Environment** do serviço que for escolhido.
+4. Confirmar/Apply e esperar os deploys terminarem. Conferir antes de
+   confirmar: os dois no plano **Free**, um em **Singapore** e o outro
+   em **Frankfurt**, `TRADING_ENABLED=false` nos dois.
+5. Abrir a URL de cada serviço + `/health` no navegador: tem que
+   responder `{"status": "ok"}`. Depois abrir `/status`.
 
-## Depois do deploy: trocar o despertador no GitHub
+Se o Blueprint já existe (caso atual), basta abrir o Blueprint no
+painel do Render e fazer **Manual sync**/Apply para ele criar o novo
+serviço de Frankfurt a partir do `render.yaml` atualizado; o serviço
+de Singapore não muda. Na sincronização, o Render pede as variáveis
+`sync: false` do serviço novo: preencher o `RUN_TOKEN` com o mesmo
+valor já usado e deixar os campos da Binance em branco.
 
-Hoje o workflow `.github/workflows/bot.yml` ainda tenta rodar o scan
-direto no GitHub (e recebe HTTP 451). Depois que o Render estiver no
-ar, o workflow passa a só acordar o Render a cada 5 minutos, mais ou
-menos assim (o token fica num secret do GitHub, nunca no arquivo):
+## Teste de Frankfurt e o despertador no GitHub
+
+O workflow `.github/workflows/bot.yml` já acorda o Render a cada
+5 minutos (token num secret do GitHub, nunca no arquivo), mas está
+**desativado** desde o HTTP 418 de Singapore. Ele continua desativado
+até o teste manual:
+
+1. Com o serviço de Frankfurt **Live**, disparar **um** scan manual
+   nele (uma chamada `POST /run` com o token, ou religar o workflow
+   apontando para a URL de Frankfurt e rodar uma vez).
+2. Conferir o `/status` de Frankfurt: se o scan terminar `ok`, a
+   região serve; se voltar `binance_http_418` ou `binance_http_451`,
+   Frankfurt também não serve e nada de ficar tentando em loop — o
+   backoff segura as chamadas seguintes.
+3. Só depois apontar a URL do workflow para o serviço que funcionou
+   (Singapore ou Frankfurt) e religar o agendamento de 5 em 5 minutos.
+
+O trecho que acorda o Render no workflow é mais ou menos assim:
 
 ```yaml
 - name: Acordar robô no Render
@@ -152,10 +209,14 @@ estratégia quebrada — passado não garante futuro.
   ordens, API key ou assinatura. Os secrets ficam só no painel do
   Render (e o `RUN_TOKEN` também num secret do GitHub), fora do código.
 - **A Binance recusou o IP do GitHub Actions com HTTP 451** no teste
-  real (localização restrita). Por isso quem executa é o Render em
-  Singapore. Se o Render também receber 451, o `/status` vai mostrar
-  `binance_http_451` e será preciso outra região/servidor permitido —
-  sem VPN/proxy para burlar a restrição.
+  real (localização restrita) e **o IP compartilhado do Render em
+  Singapore com HTTP 418** (ban temporário por excesso de pedidos de
+  outros usuários do mesmo IP). Por isso existe o serviço de teste em
+  Frankfurt. Se ele também receber 418/451, o `/status` mostra
+  `binance_http_418`/`binance_http_451` e será preciso outra
+  região/servidor permitido — sem VPN/proxy para burlar a restrição.
+  IP compartilhado de plano free pode voltar a ser banido a qualquer
+  momento; o backoff evita piorar, mas não garante disponibilidade.
 - Plano free do Render: o serviço dorme sem tráfego e a primeira
   chamada pode demorar (cold start). O estado do `/status` zera a cada
   reinício/deploy.
