@@ -1,8 +1,24 @@
 # Escritório de Trade — Robô Binance Futuros
 
-Robô que roda de graça no **GitHub Actions**, acorda a cada **5 minutos**,
-analisa os contratos perpétuos USDT da **Binance Futures USDⓈ-M** e mostra as
-melhores oportunidades com score explicado por departamento.
+Robô que analisa os contratos perpétuos USDT da **Binance Futures USDⓈ-M**
+e mostra as melhores oportunidades com score explicado por departamento.
+
+## Onde ele roda (desenho atual)
+
+O primeiro teste real rodando direto no **GitHub Actions** retornou
+**Binance HTTP 451**: a Binance recusou o IP/localização do servidor do
+GitHub. Sem VPN/proxy para burlar restrição, o desenho mudou:
+
+- **Render (Singapore, plano free)** executa o robô de verdade
+  (`server.py` + `render.yaml` neste repositório).
+- **GitHub Actions** só serve de despertador: a cada **5 minutos** ele
+  chama `POST /run` no Render com um token secreto no header
+  `X-Run-Token`. Quem fala com a Binance é o Render.
+- `GET /health` responde só `{"status": "ok"}` e `GET /status` mostra
+  apenas estado, horários e um resumo redigido do último scan — nunca
+  saldo, secrets ou IDs de ordens.
+- No plano free o Render "dorme" após um tempo sem visitas; a chamada
+  do GitHub acorda o serviço (a primeira resposta pode demorar um pouco).
 
 > **Trading começa DESLIGADO.** Sem a variável `TRADING_ENABLED` igual a
 > exatamente `true`, o robô só analisa. Nenhuma ordem é enviada.
@@ -45,33 +61,65 @@ melhores oportunidades com score explicado por departamento.
 
 ## Secrets necessários (nunca no código, nunca no chat)
 
-Em **Settings → Secrets and variables → Actions → Secrets**, cadastrar:
+Os secrets ficam no **painel do Render** (variáveis de ambiente do
+serviço), nunca neste repositório público. No `render.yaml` eles estão
+marcados com `sync: false`, ou seja: o Render pede os valores na
+criação do Blueprint e eles não são gravados no GitHub.
 
-| Secret | O que é |
+| Variável | O que é |
 | --- | --- |
+| `RUN_TOKEN` | Senha longa e aleatória que o GitHub usa para acordar o robô. O mesmo valor vai depois num secret do GitHub. Nunca mandar no chat. |
 | `BINANCE_API_KEY` | API Key ID gerado pela Binance para a chave Ed25519 |
 | `BINANCE_PRIVATE_KEY` | Chave privada Ed25519 em formato PEM (a pública vai na Binance) |
+| `TRADING_ENABLED` | Começa `false`. Só vira `true` depois do teste de leitura confirmar saldo/posições e com decisão explícita do dono. |
 
 Permissões da chave na Binance: **leitura + Futuros ligados**;
 **saque e transferência desligados**.
 
-A variável `TRADING_ENABLED` (em **Variables**) só deve virar `true` depois
-do modo `check` confirmar saldo/posições e com decisão explícita do dono.
-Sem ela, o padrão é `false`.
+## Deploy no Render (passo a passo)
 
-## Como rodar manualmente
+1. Criar conta gratuita no Render e entrar no painel.
+2. **New → Blueprint** e conectar este repositório
+   (`escritorio-trade-bot`, branch `main`). O Render lê o `render.yaml`
+   sozinho: web service Python, plano **free**, região **Singapore**.
+3. Quando ele pedir as variáveis `sync: false`:
+   - `RUN_TOKEN`: inventar uma senha longa e aleatória e guardar num
+     lugar seguro (ela será usada também no GitHub). Não mandar no chat.
+   - `BINANCE_API_KEY` e `BINANCE_PRIVATE_KEY`: podem ficar vazias
+     neste primeiro deploy, se o painel permitir — o robô só analisa
+     sem operar. Elas entram depois, na aba **Environment** do serviço.
+4. Confirmar/Apply e esperar o deploy terminar. Conferir se o plano
+   ficou **Free** e a região **Singapore** antes de confirmar.
+5. Abrir a URL do serviço + `/health` no navegador: tem que responder
+   `{"status": "ok"}`. Depois abrir `/status` para ver o estado.
 
-1. Aba **Actions** → **Escritório de Trade Bot** → **Run workflow**.
-2. Modo `check`: só leitura — saldo Futuros, posições e ordens abertas.
-   Sem secrets, ele avisa e termina sem erro feio.
-3. Modo `scan`: scanner completo; só opera se `TRADING_ENABLED=true`,
-   secrets presentes e todas as travas passarem.
-4. Modo `backtest`: avaliação histórica walk-forward simples (1h, custos
-   incluídos, sem otimização de parâmetros).
+## Depois do deploy: trocar o despertador no GitHub
 
-O agendamento roda `scan` a cada 5 minutos (o GitHub pode atrasar em horários de pico; não dependa de precisão de relógio). Isso **não é HFT**: entre uma
-execução e outra o mercado anda sozinho, protegido apenas pelo stop/alvo já
-colocados na Binance. Execuções agendadas do GitHub também podem atrasar.
+Hoje o workflow `.github/workflows/bot.yml` ainda tenta rodar o scan
+direto no GitHub (e recebe HTTP 451). Depois que o Render estiver no
+ar, o workflow passa a só acordar o Render a cada 5 minutos, mais ou
+menos assim (o token fica num secret do GitHub, nunca no arquivo):
+
+```yaml
+- name: Acordar robô no Render
+  env:
+    RUN_TOKEN: ${{ secrets.RUN_TOKEN }}
+  run: |
+    curl -sS -X POST "https://URL-DO-SERVICO.onrender.com/run" \
+      -H "X-Run-Token: $RUN_TOKEN"
+```
+
+Isso **não é HFT**: entre uma execução e outra o mercado anda sozinho,
+protegido apenas pelo stop/alvo já colocados na Binance. O GitHub pode
+atrasar o agendamento em horários de pico.
+
+## Como rodar manualmente (local)
+
+- `python bot.py check` — só leitura; sem secrets, avisa e termina.
+- `python bot.py scan` — scanner completo; só opera se
+  `TRADING_ENABLED=true`, secrets presentes e todas as travas passarem.
+- `python bot.py backtest` — avaliação histórica walk-forward simples.
+- `python server.py` — sobe o servidor HTTP local (porta via `PORT`).
 
 ## Backtest
 
@@ -101,13 +149,16 @@ estratégia quebrada — passado não garante futuro.
 
 - Repositório público: **código e logs das execuções são públicos**.
   Por isso o robô nunca imprime saldo, margem, PnL detalhado, IDs de
-  ordens, API key ou assinatura. Os secrets continuam só em
-  **GitHub Secrets**, que não são expostos pelo repositório público.
-- **A Binance pode recusar o IP do runner do GitHub com HTTP 451**
-  (localização restrita). A primeira execução manual de `scan`/`check`
-  confirma se o runner sorteado é aceito. Se der 451 de forma consistente,
-  este executor não serve para operar e será preciso um servidor em região
-  permitida — sem VPN/proxy para burlar a restrição.
+  ordens, API key ou assinatura. Os secrets ficam só no painel do
+  Render (e o `RUN_TOKEN` também num secret do GitHub), fora do código.
+- **A Binance recusou o IP do GitHub Actions com HTTP 451** no teste
+  real (localização restrita). Por isso quem executa é o Render em
+  Singapore. Se o Render também receber 451, o `/status` vai mostrar
+  `binance_http_451` e será preciso outra região/servidor permitido —
+  sem VPN/proxy para burlar a restrição.
+- Plano free do Render: o serviço dorme sem tráfego e a primeira
+  chamada pode demorar (cold start). O estado do `/status` zera a cada
+  reinício/deploy.
 - Score é heurística explicável, não previsão. Indicadores atrasam.
 - Slippage real pode superar o estimado, principalmente em notícia.
 - Se a Binance mudar endpoints/permissões, o modo `check` deve ser rodado

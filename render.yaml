@@ -1,0 +1,24 @@
+# Blueprint do Render — web service gratuito em Singapore.
+# Singapore é a região escolhida porque o runner do GitHub Actions
+# recebeu Binance HTTP 451 (localização restrita). Sem VPN/proxy.
+# Valores com sync: false são pedidos no painel do Render na criação
+# do Blueprint e nunca ficam neste repositório público.
+services:
+  - type: web
+    name: escritorio-trade-bot
+    runtime: python
+    plan: free
+    region: singapore
+    branch: main
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py
+    healthCheckPath: /health
+    envVars:
+      - key: TRADING_ENABLED
+        value: "false"
+      - key: RUN_TOKEN
+        sync: false
+      - key: BINANCE_API_KEY
+        sync: false
+      - key: BINANCE_PRIVATE_KEY
+        sync: false
