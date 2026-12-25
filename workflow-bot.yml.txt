@@ -1,0 +1,53 @@
+name: Escritório de Trade Bot
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Modo de execução"
+        required: true
+        default: "check"
+        type: choice
+        options:
+          - check
+          - scan
+          - backtest
+  schedule:
+    # A cada 5 minutos (UTC); o GitHub pode atrasar em pico. Sem TRADING_ENABLED=true, só analisa.
+    - cron: "*/5 * * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: escritorio-trade-bot
+  cancel-in-progress: false
+
+jobs:
+  bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      BINANCE_API_KEY: ${{ secrets.BINANCE_API_KEY }}
+      BINANCE_PRIVATE_KEY: ${{ secrets.BINANCE_PRIVATE_KEY }}
+      # Padrão seguro: qualquer valor diferente de "true" mantém desligado.
+      TRADING_ENABLED: ${{ vars.TRADING_ENABLED || 'false' }}
+    steps:
+      - name: Baixar código
+        uses: actions/checkout@v4
+
+      - name: Preparar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Instalar dependências
+        run: pip install -r requirements.txt
+
+      - name: Rodar robô
+        shell: bash
+        run: |
+          MODE="${{ github.event.inputs.mode || 'scan' }}"
+          echo "Evento: ${{ github.event_name }} | Modo: $MODE | Trading: $TRADING_ENABLED"
+          python bot.py "$MODE"
