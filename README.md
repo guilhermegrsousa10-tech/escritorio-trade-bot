@@ -489,9 +489,13 @@ sem secret e sem nenhuma chamada assinada.
   `cached: true` e a idade, sem chamar a Binance de novo. Sem retry.
 - Revisa **todos os contratos perpétuos USDT de Futuros** (só
   Futuros, LONG e SHORT — nada de Spot), com triagem leve de todos
-  e análise profunda multi-timeframe nos melhores. O JSON traz
-  `market: "futures"` e `counts` com quantos contratos foram
-  triados. Só manda sinal com
+  e análise profunda multi-timeframe nos melhores **mais BTC/ETH e
+  a watchlist das famosas sempre incluída** (SOL, XRP, BNB, DOGE,
+  ADA, LINK, AVAX, DOT, LTC, NEAR — atenção especial é só analisar
+  a fundo toda vez, sem duplicar; o critério de sinal **não** baixa
+  para elas). O JSON traz `market: "futures"`, `counts` com quantos
+  contratos foram triados e `watchlist_included` com as famosas
+  analisadas; sinal de famosa traz `from_watchlist: true`. Só manda sinal com
   **score ≥ 75** (BTC/ETH ≥ 82) e **sem rejeição dura**: esticado
   > 3 ATR da média, RSI 1h extremo (> 78 comprando / < 22 vendendo),
   funding extremo (|funding| > 0,10%), volatilidade anormal no 1h

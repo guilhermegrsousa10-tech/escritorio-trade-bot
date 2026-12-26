@@ -46,6 +46,14 @@ MAX_MARGIN_FRACTION = Decimal("0.50")
 MAX_MARGIN_USDT = Decimal("2.50")
 ROUND_TRIP_COST_RATE = Decimal("0.0012")  # taxas + slippage estimados (0,12%)
 TAKE_PROFIT_R = Decimal("1.8")
+# Watchlist das famosas: atenção especial do Guilherme. Entram SEMPRE
+# na análise profunda do scan/sinal (além de BTC/ETH e dos melhores
+# da triagem), sem duplicar. Isso NÃO baixa o corte de sinal: score,
+# rejeições duras, risco e RR continuam os mesmos para elas.
+WATCHLIST = (
+    "SOLUSDT", "XRPUSDT", "BNBUSDT", "DOGEUSDT", "ADAUSDT",
+    "LINKUSDT", "AVAXUSDT", "DOTUSDT", "LTCUSDT", "NEARUSDT",
+)
 
 
 class BinanceError(RuntimeError):
@@ -857,9 +865,10 @@ def scan_futures_with_counts(
     """Scanner público SÓ de Futuros: todos os perpétuos USDT.
 
     Triagem leve de todos os contratos (ticker 24h + book), análise
-    profunda multi-timeframe só nos melhores (deep_limit, BTC/ETH
-    sempre incluídos). Sem chave, sem ordens. Erros 418/429/451
-    propagam na hora, sem retry.
+    profunda multi-timeframe nos melhores (deep_limit) MAIS BTC/ETH
+    e a watchlist das famosas (WATCHLIST), sempre incluídos sem
+    duplicar. Sem chave, sem ordens. Erros 418/429/451 propagam na
+    hora, sem retry.
     """
     snapshot = fetch_market_snapshot(client, max_workers=max_workers)
     symbols = eligible_symbols(snapshot)
@@ -915,11 +924,22 @@ def scan_futures_with_counts(
             ranked.append((score, symbol))
     ranked.sort(reverse=True)
     candidates = [s for _, s in ranked[:deep_limit]]
-    for major in ("BTCUSDT", "ETHUSDT"):
-        if major in symbols and major not in candidates:
-            candidates.append(major)
+    # BTC/ETH + watchlist das famosas: sempre na profunda, sem duplicar
+    # e só se o contrato existir/estiver em negociação. No máximo +12
+    # símbolos (3 klines cada, em paralelo) — peso/tempo seguros.
+    watchlist_included = []
+    for extra in ("BTCUSDT", "ETHUSDT", *WATCHLIST):
+        if extra in symbols and extra not in candidates:
+            candidates.append(extra)
+        if extra in WATCHLIST and extra in candidates:
+            watchlist_included.append(extra)
     counts["deep_analyzed"] = len(candidates)
+    counts["watchlist_included"] = watchlist_included
     notes.append(f"{len(candidates)} candidatos passaram para análise profunda multi-timeframe.")
+    if watchlist_included:
+        notes.append(
+            "Watchlist das famosas incluída na análise profunda: "
+            + ", ".join(watchlist_included) + ".")
     derivatives_symbols = set(candidates[:derivatives_limit])
 
     def _evaluate(symbol: str) -> tuple[Optional[Opportunity], Optional[str]]:

@@ -20,8 +20,11 @@ não conhece o RUN_TOKEN. Proteção anti-abuso:
 Mercado revisado: SOMENTE Futuros — todos os contratos perpétuos
 USDT da Binance (LONG e SHORT), que é o que o Guilherme consegue
 operar com USDT. Nada de Spot. O JSON traz market: "futures" e
-counts com quantos contratos foram triados. Sem retry em
-418/429/451.
+counts com quantos contratos foram triados. A watchlist das
+famosas (SOL, XRP, BNB, DOGE, ADA, LINK, AVAX, DOT, LTC, NEAR)
+entra sempre na análise profunda, além de BTC/ETH e dos melhores
+da triagem — atenção especial é só analisar a fundo toda vez, o
+critério de sinal não muda para elas. Sem retry em 418/429/451.
 
 Critério do sinal (mais duro que o do robô automático, porque quem
 executa é humano, com atraso):
@@ -216,6 +219,7 @@ def build_signal_payload(
         "risk_usdt": float(risk_cap),
         "risk_pct": RISK_PCT,
         "counts": counts or {},
+        "watchlist_included": list((counts or {}).get("watchlist_included") or []),
         "notes": notes[:4],
         "signal": None,
         "best": _best_summary(opportunities[0] if opportunities else None),
@@ -261,6 +265,7 @@ def build_signal_payload(
         base["signal"] = {
             "signal_id": _signal_id(opp.symbol, opp.side, now_epoch),
             "symbol": opp.symbol,
+            "from_watchlist": opp.symbol in bot.WATCHLIST,
             "market": getattr(opp, "market", "futures"),
             "side": opp.side,
             "score": opp.score,
