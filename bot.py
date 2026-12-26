@@ -20,6 +20,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -693,11 +694,28 @@ def score_symbol(
 
 
 # ------------------------------------------------------------------- scanner
-def fetch_market_snapshot(client: BinanceClient) -> dict[str, Any]:
-    exchange = client.public_get("/fapi/v1/exchangeInfo")
-    tickers = client.public_get("/fapi/v1/ticker/24hr")
-    premiums = client.public_get("/fapi/v1/premiumIndex")
-    books = client.public_get("/fapi/v1/ticker/bookTicker")
+def fetch_market_snapshot(client: BinanceClient, max_workers: int = 1) -> dict[str, Any]:
+    paths = {
+        "exchange": "/fapi/v1/exchangeInfo",
+        "tickers": "/fapi/v1/ticker/24hr",
+        "premiums": "/fapi/v1/premiumIndex",
+        "books": "/fapi/v1/ticker/bookTicker",
+    }
+    if max_workers > 1:
+        # 4 chamadas públicas independentes em paralelo (Vercel: tempo curto).
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(paths))) as pool:
+            futures = {pool.submit(client.public_get, path): key
+                       for key, path in paths.items()}
+            results = {}
+            for future in as_completed(futures):
+                results[futures[future]] = future.result()  # 418/429/451 propagam
+        exchange, tickers = results["exchange"], results["tickers"]
+        premiums, books = results["premiums"], results["books"]
+    else:
+        exchange = client.public_get(paths["exchange"])
+        tickers = client.public_get(paths["tickers"])
+        premiums = client.public_get(paths["premiums"])
+        books = client.public_get(paths["books"])
     return {
         "rules": {s["symbol"]: SymbolRules.from_exchange_info(s) for s in exchange.get("symbols", [])},
         "tickers": {t["symbol"]: t for t in tickers if isinstance(t, dict) and "symbol" in t},
@@ -766,26 +784,60 @@ def derivatives_context(client: BinanceClient, symbol: str) -> tuple[Optional[fl
     return oi_change, long_short, taker
 
 
-def scan_market(client: BinanceClient, deep_limit: int = 28) -> tuple[list[Opportunity], list[str]]:
-    snapshot = fetch_market_snapshot(client)
+def scan_market(client: BinanceClient, deep_limit: int = 28,
+                derivatives_limit: int = 16,
+                max_workers: int = 1) -> tuple[list[Opportunity], list[str]]:
+    """Scanner público (sem chave, sem ordens).
+
+    max_workers > 1 paraleliza as chamadas públicas com threads — usado
+    na Vercel Function, onde o tempo por invocação é curto. O cliente é
+    sem estado nas chamadas públicas, então threads são seguras aqui.
+    Erros 418/429/451 sempre propagam na hora (sem retry, sem insistir
+    durante ban de IP compartilhado).
+    """
+    snapshot = fetch_market_snapshot(client, max_workers=max_workers)
     symbols = eligible_symbols(snapshot)
     notes = [f"{len(symbols)} contratos perpétuos USDT em negociação avaliados na triagem inicial."]
-    # Regime geral: BTC + ETH em 4h/1h.
+    # Regime geral: BTC + ETH em 4h/1h. As views são reusadas na análise
+    # profunda (BTC/ETH sempre entram como candidatos), sem repetir klines.
     regime = 0.0
     benchmark_change: dict[str, float] = {}
-    for bench in ("BTCUSDT", "ETHUSDT"):
+    benchmark_views: dict[str, dict[str, TimeframeView]] = {}
+
+    def _regime_views(bench: str) -> dict[str, TimeframeView]:
+        return fetch_views(client, bench)
+
+    benches = [b for b in ("BTCUSDT", "ETHUSDT")]
+    for bench in benches:
         ticker = snapshot["tickers"].get(bench, {})
         benchmark_change[bench] = float(ticker.get("priceChangePercent", 0) or 0) / 100.0
-        try:
-            views = fetch_views(client, bench)
-            if views:
-                regime += sum(v.trend for v in views.values()) / len(views)
-        except BinanceError as exc:
-            if exc.status in (418, 429, 451):
-                raise
-            notes.append(f"Regime {bench} indisponível: {exc}")
-        except Exception as exc:
-            notes.append(f"Regime {bench} indisponível: {exc}")
+    if max_workers > 1:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = {pool.submit(_regime_views, b): b for b in benches}
+            for future in as_completed(futures):
+                bench = futures[future]
+                try:
+                    benchmark_views[bench] = future.result()
+                except BinanceError as exc:
+                    if exc.status in (418, 429, 451):
+                        raise
+                    notes.append(f"Regime {bench} indisponível: {exc}")
+                except Exception as exc:
+                    notes.append(f"Regime {bench} indisponível: {exc}")
+    else:
+        for bench in benches:
+            try:
+                benchmark_views[bench] = _regime_views(bench)
+            except BinanceError as exc:
+                if exc.status in (418, 429, 451):
+                    raise
+                notes.append(f"Regime {bench} indisponível: {exc}")
+            except Exception as exc:
+                notes.append(f"Regime {bench} indisponível: {exc}")
+    for bench in benches:
+        views = benchmark_views.get(bench) or {}
+        if views:
+            regime += sum(v.trend for v in views.values()) / len(views)
     regime = clamp(regime / 2.0, -1, 1)
     notes.append(f"Regime BTC/ETH: {regime:+.2f} (-1 baixa, +1 alta).")
 
@@ -809,27 +861,26 @@ def scan_market(client: BinanceClient, deep_limit: int = 28) -> tuple[list[Oppor
             candidates.append(major)
     notes.append(f"{len(candidates)} candidatos passaram para análise profunda multi-timeframe.")
 
-    opportunities: list[Opportunity] = []
-    for index, symbol in enumerate(candidates):
+    def _evaluate(index: int, symbol: str) -> tuple[Optional[Opportunity], Optional[str]]:
         ticker = snapshot["tickers"].get(symbol, {})
         premium = snapshot["premiums"].get(symbol, {})
         book = snapshot["books"].get(symbol, {})
         bid, ask = float(book.get("bidPrice", 0) or 0), float(book.get("askPrice", 0) or 0)
         spread = (ask - bid) / ((ask + bid) / 2) if bid > 0 and ask > bid else 1.0
-        try:
-            views = fetch_views(client, symbol)
-        except BinanceError as exc:
-            if exc.status in (418, 429, 451):
-                raise
-            notes.append(f"{symbol}: klines indisponíveis ({exc}).")
-            continue
-        except Exception as exc:
-            notes.append(f"{symbol}: klines indisponíveis ({exc}).")
-            continue
+        views = benchmark_views.get(symbol)
+        if views is None:
+            try:
+                views = fetch_views(client, symbol)
+            except BinanceError as exc:
+                if exc.status in (418, 429, 451):
+                    raise
+                return None, f"{symbol}: klines indisponíveis ({exc})."
+            except Exception as exc:
+                return None, f"{symbol}: klines indisponíveis ({exc})."
         if "1h" not in views or "4h" not in views:
-            continue
+            return None, None
         oi_change = long_short = taker = None
-        if index < 16:  # derivativos só nos mais promissores: respeita rate limit
+        if index < derivatives_limit:  # derivativos só nos mais promissores
             oi_change, long_short, taker = derivatives_context(client, symbol)
         change = float(ticker.get("priceChangePercent", 0) or 0) / 100.0
         relative = change - benchmark_change.get("BTCUSDT", 0.0)
@@ -842,7 +893,31 @@ def scan_market(client: BinanceClient, deep_limit: int = 28) -> tuple[list[Oppor
         # Preço executável aproximado pelo book, não só fechamento do candle.
         if bid > 0 and ask > 0:
             opp.price = Decimal(str(ask if opp.side == "LONG" else bid))
-        opportunities.append(opp)
+        return opp, None
+
+    opportunities: list[Opportunity] = []
+    if max_workers > 1 and len(candidates) > 1:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = {pool.submit(_evaluate, i, s): s
+                       for i, s in enumerate(candidates)}
+            try:
+                for future in as_completed(futures):
+                    opp, note = future.result()  # 418/429/451 propagam
+                    if note:
+                        notes.append(note)
+                    if opp is not None:
+                        opportunities.append(opp)
+            except BaseException:
+                for future in futures:
+                    future.cancel()  # não insistir durante ban/erro fatal
+                raise
+    else:
+        for index, symbol in enumerate(candidates):
+            opp, note = _evaluate(index, symbol)
+            if note:
+                notes.append(note)
+            if opp is not None:
+                opportunities.append(opp)
     opportunities.sort(key=lambda item: item.score, reverse=True)
     return opportunities, notes
 

@@ -1,1 +1,1 @@
-{"$schema":"https://openapi.vercel.sh/vercel.json","framework":null,"functions":{"api/*.py":{"excludeFiles":"{tests/**,bot.py,server.py,workflow-bot.yml.txt}","maxDuration":15}},"regions":["sin1"]}
+{"$schema":"https://openapi.vercel.sh/vercel.json","framework":null,"functions":{"api/*.py":{"excludeFiles":"{tests/**,server.py,workflow-bot.yml.txt}","maxDuration":60}},"regions":["sin1"]}

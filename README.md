@@ -42,11 +42,12 @@ O teste manual de Frankfurt (25/12/2026) **também retornou Binance
 HTTP 418**, com banimento até **2026-12-27T03:38:00Z**
 (00:38 de 27/12 no horário de São Paulo); o backoff funcionou e o
 workflow foi desativado de novo. Ou seja: os IPs compartilhados do
-Render nas duas regiões estavam banidos. O próximo teste é outro
-executor gratuito, a **Vercel Hobby em Singapore (`sin1`)** — também
-sem garantia: o IP de lá pode receber 418/451 do mesmo jeito.
-Sem VPN/proxy. (O Railway foi descartado: a equipe deles confirma
-que a Binance bloqueia os IPs do Railway.)
+Render nas duas regiões estavam banidos. O executor seguinte,
+**Vercel Hobby em Singapore (`sin1`)**, passou no teste único em
+25/12/2026 às 21:27 (São Paulo): `{"ok": true, "status_http": 200}`.
+Sem garantia permanente: o IP de lá também é compartilhado e pode
+receber 418/451 depois. Sem VPN/proxy. (O Railway foi descartado: a
+equipe deles confirma que a Binance bloqueia os IPs do Railway.)
 
 ### Backoff automático em HTTP 429/418
 
@@ -233,15 +234,18 @@ novos. Healthcheck e domínio público são configurados no painel.
   HTTP 418/451 da Binance a qualquer momento. O backoff do robô
   evita piorar o ban, mas não garante disponibilidade.
 
-## Teste na Vercel Hobby — Singapore (`sin1`)
+## Vercel Hobby — Singapore (`sin1`): teste aprovado e scan
 
 Pesquisa de 25/12/2026: o Railway é bloqueado pela Binance
 (confirmação da equipe deles), então a melhor aposta gratuita sem
 cartão passou a ser a **Vercel Hobby** com a função em **Singapore
-(`sin1`)**. Sem garantia: o IP de saída também é compartilhado e
-pode estar banido — por isso o teste é **uma única requisição
-pública** (`GET /fapi/v1/time`, sem chave, sem ordem, sem retry)
-antes de qualquer compromisso.
+(`sin1`)**. O teste único (**uma requisição pública**
+`GET /fapi/v1/time`, sem chave, sem ordem, sem retry) foi feito em
+25/12/2026 às 21:27 (São Paulo) e **passou**:
+`{"ok": true, "status_http": 200, "outcome": "ok"}`. Com isso, o
+scan completo foi adaptado para a Vercel (abaixo). Continua sem
+garantia permanente: o IP de saída é compartilhado e pode ser
+banido depois; o backoff e o teste manual continuam valendo.
 
 O repositório já está preparado, sem mexer em Render/Railway:
 
@@ -253,10 +257,30 @@ O repositório já está preparado, sem mexer em Render/Railway:
   headers ou token. É POST de propósito, para crawler não disparar.
 - `api/health.py` — `GET /api/health` responde `{"status": "ok"}`,
   sem chamar a Binance.
+- `api/scan.py` — `POST /api/scan`: scan público completo (sem
+  chave, sem ordem — o cliente nasce sem credenciais, então este
+  endpoint **não consegue operar** mesmo se `TRADING_ENABLED`
+  mudar). Exige `X-Run-Token` igual a `RUN_TOKEN` (401/503 sem
+  chamar a Binance) e responde JSON redigido: `ok`, `outcome`,
+  `duration_seconds`, top candidatos (símbolo, score, direção,
+  motivos resumidos) e recusas contadas. Em 429/418 responde
+  `outcome: "binance_http_418"` (ou 429) com `retry_after_seconds`/
+  `banned_until` quando a Binance informa, **sem retry interno**.
+  Scan enxuto para IP compartilhado: triagem de todos os perpétuos
+  USDT, análise profunda nos 12 melhores (+ BTC/ETH sempre, com as
+  klines do regime reusadas), derivativos só nos 6 primeiros,
+  chamadas públicas em paralelo (8 threads), timeout de 5s por
+  chamada. Estimativa: ~64 requisições e ~160 de peso por scan
+  (limite da Binance: 2400 peso/min por IP) — bem abaixo de
+  300/scan. É **stateless**: backoff não sobrevive entre chamadas
+  (limitação conhecida; próxima etapa pode usar armazenamento
+  externo gratuito para guardar o prazo do ban).
 - `vercel.json` — `regions: ["sin1"]` (o Hobby permite escolher
   **uma** região; o padrão seria `iad1`, nos EUA — **nunca usar
   `iad1`** aqui), preset **Other** (`framework: null`, para os
-  arquivos de `api/` virarem funções) e `maxDuration` de 15s.
+  arquivos de `api/` virarem funções) e `maxDuration` de 60s como
+  teto de segurança (o Hobby permite até 300s com Fluid compute;
+  a meta do scan é terminar em poucos segundos).
 
 ### Passo a passo (pelo celular)
 
@@ -285,10 +309,11 @@ O repositório já está preparado, sem mexer em Render/Railway:
    teste (e EUA é região restrita para a Binance).
 7. Abrir no navegador `https://SEU-PROJETO.vercel.app/api/health`:
    tem que responder `{"status": "ok"}`.
-8. **Não religar o cron/workflow ainda.** O teste é **um** disparo
-   manual único do GitHub (Run workflow, uma vez) chamando
-   `POST /api/binance_test` com o token — e só depois de conferir
-   domínio + região `sin1` no print.
+8. **Não religar o cron/workflow ainda.** O teste único chamando
+   `POST /api/binance_test` já passou (200 em 25/12/2026). O próximo
+   passo é **um** disparo manual único do GitHub (Run workflow, uma
+   vez) chamando `POST /api/scan` com o token, para conferir o scan
+   completo e a duração — só depois disso decidir o agendamento.
 
 ### Como ler o resultado do teste único
 
@@ -321,37 +346,40 @@ O repositório já está preparado, sem mexer em Render/Railway:
   Futuros na UE/Portugal em 2026. Confirmar a residência real/KYC
   antes de qualquer ordem — sem VPN/proxy nem país falso.
 
-## Teste do executor e o despertador no GitHub
+## Teste do scan e o despertador no GitHub
 
 O workflow `.github/workflows/bot.yml` acorda o executor a cada
-5 minutos (token num secret do GitHub, nunca no arquivo), mas está
-**desativado** desde os HTTP 418 do Render. Ele continua desativado
-até o teste manual decidir o executor:
+5 minutos (token num secret do GitHub, nunca no arquivo). Ele foi
+religado só para o teste único da Vercel, que passou com HTTP 200.
+Antes de deixar o agendamento rodando, testar o scan completo
+**uma vez**:
 
-1. Com o serviço do Railway no ar e `/health` respondendo, disparar
-   **um** scan manual nele: apontar temporariamente a URL do
-   workflow para o domínio do Railway, religar (**Enable workflow**)
-   e rodar **uma vez** (**Run workflow**). Depois do teste, se der
-   erro, desativar de novo.
-2. Conferir o `/status` do Railway: se o scan terminar `ok`, o
-   executor serve; se voltar `binance_http_418` ou
-   `binance_http_451`, o Railway também não serve por enquanto e
-   nada de ficar tentando em loop — o backoff segura as chamadas
-   seguintes e o workflow volta a ficar desativado.
-3. Só depois de um scan `ok` manter a URL do workflow apontando para
-   o serviço que funcionou (Railway, ou Render Singapore/Frankfurt
-   quando o ban expirar) e deixar o agendamento de 5 em 5 minutos
-   ligado.
+1. Trocar a URL do workflow para `POST /api/scan` no domínio da
+   Vercel (código inteiro na conversa com o Muse; o trecho central
+   é o `curl` abaixo), mantendo o header `X-Run-Token` vindo do
+   secret `RUN_TOKEN`.
+2. Rodar **uma vez** (**Run workflow**) e abrir o log do passo:
+   tem que aparecer JSON com `"ok": true`, `"outcome": "ok"`,
+   `duration_seconds` de poucos segundos e o top de candidatos.
+3. Se aparecer `"outcome": "binance_http_418"` ou `451`, o IP
+   compartilhado caiu em ban/restrição: **desativar o workflow de
+   novo** e não ficar tentando em loop (a resposta traz
+   `retry_after_seconds`/`banned_until` quando a Binance informa).
+4. Só depois de um scan `ok` decidir deixar o agendamento de
+   5 em 5 minutos ligado. Trading continua desligado nesta etapa:
+   `/api/scan` só analisa, sem chave e sem ordens.
 
 O trecho que acorda o executor no workflow é mais ou menos assim:
 
 ```yaml
-- name: Acordar robô no executor
+- name: Scan na Vercel
   env:
     RUN_TOKEN: ${{ secrets.RUN_TOKEN }}
   run: |
-    curl -sS -X POST "https://URL-DO-SERVICO/run" \
+    curl --fail-with-body --max-time 120 -sS -X POST \
+      "https://escritorio-trade-bot.vercel.app/api/scan" \
       -H "X-Run-Token: $RUN_TOKEN"
+    echo
 ```
 
 Isso **não é HFT**: entre uma execução e outra o mercado anda sozinho,
@@ -404,9 +432,12 @@ estratégia quebrada — passado não garante futuro.
   2026-12-27T03:38:00Z). O Railway foi descartado (a Binance bloqueia
 os IPs deles, segundo a própria equipe), então o próximo teste é a
 Vercel Hobby em `sin1`, com uma única requisição pública. Se ela
-  também receber 418/451, o `/status` mostra
-  `binance_http_418`/`binance_http_451` e será preciso outra
-  região/servidor permitido — sem VPN/proxy para burlar a restrição.
+  também receber 418/451 depois, o `/api/scan` responde
+  `outcome: "binance_http_418"`/`451` e será preciso esperar o ban
+  ou outra região/servidor permitido — sem VPN/proxy para burlar a
+  restrição. Na Vercel o backoff não persiste entre chamadas
+  (stateless), então o workflow deve ser desativado durante um ban
+  até existir armazenamento externo para o prazo.
   IP compartilhado de plano free pode voltar a ser banido a qualquer
   momento; o backoff evita piorar, mas não garante disponibilidade.
 - Planos free (Render e Railway): o serviço dorme sem tráfego e a
