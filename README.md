@@ -476,6 +476,43 @@ da conta pela residência real/KYC continua pré-requisito (sem
 VPN/proxy nem país falso). Sem promessa de lucro.
 
 
+## Sinais manuais no chat (`GET /api/signal`)
+
+A Binance bloqueou ativar Futuros na chave API pela região da conta,
+então o robô **não opera**: ele só manda sinal e o Guilherme executa
+manualmente no app, se decidir. O endpoint é público e sem token
+(quem consulta é o Muse no chat, que não conhece o `RUN_TOKEN`),
+sem secret e sem nenhuma chamada assinada.
+
+- **Cache de 4 minutos** por instância (inclusive para erro
+  418/429/451): consulta repetida devolve o mesmo resultado com
+  `cached: true` e a idade, sem chamar a Binance de novo. Sem retry.
+- Roda o scan enxuto (triagem de todos os perpétuos USDT, análise
+  profunda multi-timeframe nos melhores) e só manda sinal com
+  **score ≥ 75** (BTC/ETH ≥ 82) e **sem rejeição dura**: esticado
+  > 3 ATR da média, RSI 1h extremo (> 78 comprando / < 22 vendendo),
+  funding extremo (|funding| > 0,10%), volatilidade anormal no 1h
+  ou timeframes em conflito.
+- Sinal completo para banca de **5 USDT**: símbolo, lado, score,
+  preço atual, entrada a mercado com validade de 10 minutos, stop,
+  alvo a 5R, distância do stop, alavancagem sugerida
+  (≤ 5x comum, ETH ≤ 10x, BTC ≤ 20x só para o notional mínimo),
+  margem isolada, notional, quantidade aproximada respeitando
+  `minNotional`/`stepSize`/`tickSize`, motivos e avisos. Risco de
+  **1% da banca por sinal (0,05 USDT**, incluindo estimativa de
+  taxas) e alvo a **5R (RR 1:5)**; o JSON traz `risk_pct: 1` e
+  `rr: 5`. O teto de 0,05 nunca é furado: se o notional mínimo
+  impedir risco tão baixo (caso típico de BTC/ETH), o sinal vem
+  `null` com o motivo.
+  `signal_id` determinístico (símbolo+lado+janela de 15 min) evita
+  mandar o mesmo sinal duas vezes no chat.
+- Sem oportunidade que passe em tudo: `signal: null`, resumo do
+  melhor candidato e o motivo. Dimensionamento recusando também
+  vira `signal: null` com o motivo.
+- Execução manual é decisão do Guilherme: conferir preço no app,
+  margem isolada, 1 posição por vez, stop/alvo logo após abrir.
+  Sinal é heurística, não previsão; sem promessa de lucro.
+
 ## Como rodar manualmente (local)
 
 - `python bot.py check` — só leitura; sem secrets, avisa e termina.

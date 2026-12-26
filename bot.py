@@ -255,6 +255,8 @@ def size_order(
     entry_price: Decimal,
     stop_distance: Decimal,
     available_balance: Decimal,
+    risk_cap_override: Optional[Decimal] = None,
+    take_profit_r: Decimal = TAKE_PROFIT_R,
 ) -> tuple[Optional[SizedOrder], list[str]]:
     """Dimensiona pela perda máxima, respeitando filtros e margem isolada."""
     reasons: list[str] = []
@@ -267,7 +269,7 @@ def size_order(
         return None, ["stop perto demais do preço (ruído/taxas dominam)"]
     if stop_pct > Decimal("0.08"):
         return None, ["stop longe demais para a banca de teste"]
-    risk_cap = risk_cap_for(rules.symbol)
+    risk_cap = risk_cap_override if risk_cap_override is not None else risk_cap_for(rules.symbol)
     # Perda no stop + custo estimado de ida/volta precisa caber no teto.
     desired_notional = risk_cap / (stop_pct + ROUND_TRIP_COST_RATE)
     if rules.symbol not in {"BTCUSDT", "ETHUSDT"}:
@@ -306,12 +308,12 @@ def size_order(
         return None, ["margem usaria a banca inteira"]
     if side == "LONG":
         stop_raw = entry_price - stop_distance
-        tp_raw = entry_price + stop_distance * TAKE_PROFIT_R
+        tp_raw = entry_price + stop_distance * take_profit_r
         stop_price = round_to_tick(stop_raw, rules.tick_size, "down")
         tp_price = round_to_tick(tp_raw, rules.tick_size, "up")
     else:
         stop_raw = entry_price + stop_distance
-        tp_raw = entry_price - stop_distance * TAKE_PROFIT_R
+        tp_raw = entry_price - stop_distance * take_profit_r
         stop_price = round_to_tick(stop_raw, rules.tick_size, "up")
         tp_price = round_to_tick(tp_raw, rules.tick_size, "down")
     if stop_price <= 0 or tp_price <= 0:
@@ -604,6 +606,12 @@ class Opportunity:
     quote_volume_24h: float = 0.0
     spread_pct: float = 0.0
     sized: Optional[SizedOrder] = None
+    # Métricas cruas p/ filtros duros do endpoint de sinal manual
+    # (api/signal.py), sem precisar parsear texto de reasons/rejections.
+    stretched_atr: float = 0.0      # maior distância da EMA21 em ATRs
+    rsi_1h: float = 50.0
+    atr_pct_1h: float = 0.0
+    timeframe_conflict: bool = False
 
 
 def score_symbol(
@@ -686,7 +694,9 @@ def score_symbol(
         rejections.append("liquidez 24h baixa (-10)")
     # Conflito entre timeframes derruba a qualidade.
     trends = [v.trend for v in views.values()]
-    if trends and max(trends) > 0.35 and min(trends) < -0.35:
+    timeframe_conflict = bool(
+        trends and max(trends) > 0.35 and min(trends) < -0.35)
+    if timeframe_conflict:
         score -= 8
         rejections.append("timeframes em conflito (-8)")
     price = Decimal(str(main.last_close)) if main else Decimal("0")
@@ -696,6 +706,10 @@ def score_symbol(
         atr_value=atr_value, departments=departments, reasons=reasons,
         rejections=rejections, funding_rate=funding_rate,
         quote_volume_24h=quote_volume_24h, spread_pct=spread_pct,
+        stretched_atr=round(stretched, 2),
+        rsi_1h=round(main.rsi_value, 1) if main else 50.0,
+        atr_pct_1h=atr_pct,
+        timeframe_conflict=timeframe_conflict,
     )
 
 
