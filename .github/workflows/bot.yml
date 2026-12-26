@@ -21,5 +21,5 @@ jobs:
         env:
           RUN_TOKEN: ${{ secrets.RUN_TOKEN }}
         run: |
-          curl --fail-with-body --max-time 180 -sS -X POST "https://escritorio-trade-bot.onrender.com/run" \
+          curl --fail-with-body --max-time 180 -sS -X POST "https://escritorio-trade-bot-fra.onrender.com/run" \
             -H "X-Run-Token: $RUN_TOKEN"
