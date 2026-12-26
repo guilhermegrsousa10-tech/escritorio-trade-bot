@@ -599,3 +599,15 @@ USDT validados (`^[A-Z0-9]{2,20}USDT$`), com cache de 30s por
 instância e sem retry em 418/429/451 (`outcome: "binance_http_418"`
 etc.). Serve para o Muse atualizar o Guilherme no chat sobre as
 operações abertas. Não opera e não lê conta nenhuma.
+
+## Análise a fundo sob demanda (`GET /api/analyze?symbols=SOLUSDT,XRPUSDT`)
+
+Endpoint público, sem token e sem secrets: roda a mesma análise
+profunda do scanner (multi-timeframe 15m/1h/4h, score 0-100
+explicável por departamento, motivos, penalidades/rejeições e
+rejeições duras, funding/derivativos e regime BTC/ETH) só nos
+símbolos pedidos — até 10 pares USDT de Futuros perpétuo, na ordem
+pedida. Cache de 4 minutos por conjunto de símbolos e sem retry em
+418/429/451. Serve para o Guilherme pedir as criptos famosas a
+fundo no chat (Solana, XRP etc.). Não é sinal e não opera: o sinal
+manual com corte/dimensionamento continua sendo o `/api/signal`.

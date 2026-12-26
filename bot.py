@@ -985,6 +985,111 @@ def scan_futures_with_counts(
     return opportunities, notes, snapshot["rules"], counts
 
 
+def analyze_symbols(
+        client: BinanceClient, symbols: list[str], max_workers: int = 8
+) -> tuple[list[Opportunity], list[str], dict[str, Any]]:
+    """Análise profunda só nos símbolos pedidos (ex.: as famosas).
+
+    Mesma análise do scanner (multi-TF 15m/1h/4h, score explicável,
+    funding/derivativos, regime BTC/ETH), sem triagem: cada símbolo
+    pedido é avaliado a fundo. Símbolo inexistente/fora de Futuros
+    perpétuo USDT volta como nota, sem derrubar os outros. Sem
+    chave, sem ordens; 418/429/451 propagam sem retry.
+    """
+    snapshot = fetch_market_snapshot(client, max_workers=max_workers)
+    eligible = set(eligible_symbols(snapshot))
+    notes: list[str] = []
+    targets = [s for s in symbols if s in eligible]
+    for symbol in symbols:
+        if symbol not in eligible:
+            notes.append(f"{symbol}: não é perpétuo USDT em negociação em Futuros.")
+    counts: dict[str, Any] = {
+        "requested": len(symbols),
+        "deep_analyzed": len(targets),
+    }
+
+    # Regime BTC/ETH igual ao scanner; views reusadas se pedidos.
+    regime = 0.0
+    benchmark_change: dict[str, float] = {}
+    benchmark_views: dict[str, dict[str, TimeframeView]] = {}
+    benches = ["BTCUSDT", "ETHUSDT"]
+    for bench in benches:
+        ticker = snapshot["tickers"].get(bench, {})
+        benchmark_change[bench] = float(ticker.get("priceChangePercent", 0) or 0) / 100.0
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = {pool.submit(fetch_views, client, b): b for b in benches}
+        for future in as_completed(futures):
+            bench = futures[future]
+            try:
+                benchmark_views[bench] = future.result()
+            except BinanceError as exc:
+                if exc.status in (418, 429, 451):
+                    raise
+                notes.append(f"Regime {bench} indisponível: {exc}")
+            except Exception as exc:
+                notes.append(f"Regime {bench} indisponível: {exc}")
+    for bench in benches:
+        views = benchmark_views.get(bench) or {}
+        if views:
+            regime += sum(v.trend for v in views.values()) / len(views)
+    regime = clamp(regime / 2.0, -1, 1)
+    notes.append(f"Regime BTC/ETH: {regime:+.2f} (-1 baixa, +1 alta).")
+
+    def _evaluate(symbol: str) -> tuple[Optional[Opportunity], Optional[str]]:
+        ticker = snapshot["tickers"].get(symbol, {})
+        premium = snapshot["premiums"].get(symbol, {})
+        book = snapshot["books"].get(symbol, {})
+        bid = float(book.get("bidPrice", 0) or 0)
+        ask = float(book.get("askPrice", 0) or 0)
+        spread = (ask - bid) / ((ask + bid) / 2) if bid > 0 and ask > bid else 1.0
+        views = benchmark_views.get(symbol)
+        if views is None:
+            try:
+                views = fetch_views(client, symbol)
+            except BinanceError as exc:
+                if exc.status in (418, 429, 451):
+                    raise
+                return None, f"{symbol}: klines indisponíveis ({exc})."
+            except Exception as exc:
+                return None, f"{symbol}: klines indisponíveis ({exc})."
+        if "1h" not in views or "4h" not in views:
+            return None, f"{symbol}: histórico insuficiente para análise profunda."
+        oi_change, long_short, taker = derivatives_context(client, symbol)
+        change = float(ticker.get("priceChangePercent", 0) or 0) / 100.0
+        relative = change - benchmark_change.get("BTCUSDT", 0.0)
+        opp = score_symbol(
+            symbol=symbol, views=views, regime=regime,
+            relative_strength=relative,
+            funding_rate=float(premium.get("lastFundingRate", 0) or 0),
+            oi_change_pct=oi_change, long_short_ratio=long_short,
+            taker_ratio=taker,
+            quote_volume_24h=float(ticker.get("quoteVolume", 0) or 0),
+            spread_pct=spread, market="futures",
+        )
+        if bid > 0 and ask > 0:
+            opp.price = Decimal(str(ask if opp.side == "LONG" else bid))
+        return opp, None
+
+    by_symbol: dict[str, Opportunity] = {}
+    if targets:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = {pool.submit(_evaluate, s): s for s in targets}
+            try:
+                for future in as_completed(futures):
+                    opp, note = future.result()  # 418/429/451 propagam
+                    if note:
+                        notes.append(note)
+                    if opp is not None:
+                        by_symbol[opp.symbol] = opp
+            except BaseException:
+                for future in futures:
+                    future.cancel()
+                raise
+    # Mantém a ordem pedida por Guilherme.
+    opportunities = [by_symbol[s] for s in symbols if s in by_symbol]
+    return opportunities, notes, counts
+
+
 def print_scan(opportunities: list[Opportunity], notes: list[str], top: int = 10) -> None:
     lines = ["## Scanner do Escritório de Trade", ""]
     lines.extend(f"- {note}" for note in notes)
