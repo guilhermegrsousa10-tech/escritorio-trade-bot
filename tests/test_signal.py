@@ -190,3 +190,120 @@ class SignalCacheAndErrorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SpotSignalTests(unittest.TestCase):
+    def test_sinal_spot_long_sem_alavancagem(self):
+        _status, payload = _endpoint(
+            [_opp("XYZUSDT", score=85.0, market="spot")],
+            rules={"XYZUSDT": _rules("XYZUSDT")})
+        sig = payload["signal"]
+        self.assertIsNotNone(sig, payload["reason"])
+        self.assertEqual(sig["market"], "spot")
+        self.assertEqual(sig["side"], "LONG")
+        self.assertEqual(sig["leverage"], 1)
+        self.assertEqual(sig["margin_mode"], "spot")
+        self.assertAlmostEqual(sig["margin_usdt"], sig["notional_usdt"])
+        self.assertLessEqual(sig["notional_usdt"], 5)
+        self.assertLessEqual(sig["estimated_risk_usdt"], 0.05)
+        self.assertEqual(payload["best"]["market"], "spot")
+
+    def test_spot_short_nao_vira_sinal(self):
+        _status, payload = _endpoint(
+            [_opp("XYZUSDT", side="SHORT", score=90.0, market="spot")],
+            rules={"XYZUSDT": _rules("XYZUSDT")})
+        self.assertIsNone(payload["signal"])
+        self.assertIn("Spot só sinal LONG", payload["reason"])
+
+
+def _klines(limit):
+    rows, price = [], 100.0
+    for i in range(limit):
+        price *= 1.001
+        rows.append([i, str(price), str(price * 1.001),
+                     str(price * 0.999), str(price), "10",
+                     i, "1000000", 1, "5", "500000", "0"])
+    return rows
+
+
+class _FakeFutures:
+    def public_get(self, path, params=None):
+        params = params or {}
+        symbols = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+        if path == "/fapi/v1/exchangeInfo":
+            return {"symbols": [{
+                "symbol": s, "status": "TRADING",
+                "contractType": "PERPETUAL", "quoteAsset": "USDT",
+                "marginAsset": "USDT", "filters": []} for s in symbols]}
+        if path == "/fapi/v1/ticker/24hr":
+            return [{"symbol": s, "quoteVolume": "50000000",
+                     "priceChangePercent": "2.0"} for s in symbols]
+        if path == "/fapi/v1/premiumIndex":
+            return [{"symbol": s, "lastFundingRate": "0.0001"}
+                    for s in symbols]
+        if path == "/fapi/v1/ticker/bookTicker":
+            return [{"symbol": s, "bidPrice": "100", "askPrice": "100.01"}
+                    for s in symbols]
+        if path == "/fapi/v1/klines":
+            return _klines(int(params["limit"]))
+        if "openInterestHist" in path:
+            return [{"sumOpenInterestValue": "100"},
+                    {"sumOpenInterestValue": "110"}]
+        if "globalLongShort" in path:
+            return [{"longShortRatio": "1.2"}]
+        if "takerlongshort" in path:
+            return [{"buySellRatio": "1.1"}]
+        raise AssertionError(path)
+
+
+class _FakeSpot:
+    def public_get(self, path, params=None):
+        params = params or {}
+        raw = [
+            {"symbol": "XYZUSDT", "baseAsset": "XYZ", "quoteAsset": "USDT",
+             "status": "TRADING", "isSpotTradingAllowed": True, "filters": []},
+            {"symbol": "SOLUSDT", "baseAsset": "SOL", "quoteAsset": "USDT",
+             "status": "TRADING", "isSpotTradingAllowed": True, "filters": []},
+            {"symbol": "USDCUSDT", "baseAsset": "USDC", "quoteAsset": "USDT",
+             "status": "TRADING", "isSpotTradingAllowed": True, "filters": []},
+        ]
+        if path == "/api/v3/exchangeInfo":
+            return {"symbols": raw}
+        if path == "/api/v3/ticker/24hr":
+            return [{"symbol": r["symbol"], "quoteVolume": "50000000",
+                     "priceChangePercent": "3.0"} for r in raw]
+        if path == "/api/v3/ticker/bookTicker":
+            return [{"symbol": r["symbol"], "bidPrice": "100",
+                     "askPrice": "100.01"} for r in raw]
+        if path == "/api/v3/klines":
+            return _klines(int(params["limit"]))
+        raise AssertionError(path)
+
+
+class CombinedScanTests(unittest.TestCase):
+    def test_scan_combinado_counts_e_spot_so_sem_futuros(self):
+        opps, _notes, _rules, counts = bot.scan_all_markets_with_rules(
+            _FakeFutures(), _FakeSpot(), deep_limit=16,
+            derivatives_limit=6, max_workers=8)
+        self.assertEqual(counts["futures_pairs_triaged"], 3)
+        # XYZ entra; SOL já tem Futuros e USDC é stable: fora.
+        self.assertEqual(counts["spot_only_pairs_triaged"], 1)
+        self.assertEqual(counts["spot_status"], "ok")
+        self.assertEqual(counts["spot_deep"], 1)
+        markets = {(o.symbol, o.market) for o in opps}
+        self.assertIn(("XYZUSDT", "spot"), markets)
+        self.assertIn(("SOLUSDT", "futures"), markets)
+
+    def test_spot_indisponivel_nao_quebra_futuros(self):
+        class BrokenSpot:
+            def public_get(self, path, params=None):
+                raise bot.BinanceError("restrito", status=451)
+
+        opps, _notes, _rules, counts = bot.scan_all_markets_with_rules(
+            _FakeFutures(), BrokenSpot(), deep_limit=16,
+            derivatives_limit=6, max_workers=8)
+        self.assertTrue(opps)
+        self.assertTrue(all(o.market == "futures" for o in opps))
+        self.assertEqual(counts["spot_status"], "unavailable")
+        self.assertEqual(counts["spot_error"], "binance_http_451")
+        self.assertEqual(counts["spot_only_pairs_triaged"], 0)
