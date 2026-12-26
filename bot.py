@@ -28,7 +28,6 @@ from decimal import Decimal, ROUND_CEILING, ROUND_DOWN, ROUND_HALF_UP
 from typing import Any, Iterable, Optional
 
 BASE_URL = os.environ.get("BINANCE_FAPI_BASE", "https://fapi.binance.com").rstrip("/")
-SPOT_BASE_URL = os.environ.get("BINANCE_SPOT_BASE", "https://api.binance.com").rstrip("/")
 TZ_BR = timezone(timedelta(hours=-3))
 USER_AGENT = "escritorio-trade-bot/1.0"
 
@@ -615,7 +614,7 @@ class Opportunity:
     rsi_1h: float = 50.0
     atr_pct_1h: float = 0.0
     timeframe_conflict: bool = False
-    market: str = "futures"  # "futures" | "spot"
+    market: str = "futures"  # scanner é só Futuros perpétuo USDT
 
 
 def score_symbol(
@@ -761,66 +760,6 @@ def eligible_symbols(snapshot: dict[str, Any]) -> list[str]:
     return out
 
 
-# Bases que não fazem sentido como sinal Spot LONG: stablecoins e
-# tokens alavancados (UP/DOWN/BULL/BEAR).
-_SPOT_EXCLUDED_BASES = {
-    "USDC", "FDUSD", "TUSD", "BUSD", "DAI", "USDP", "USD1", "EUR", "GBP",
-    "AEUR", "XUSD", "BFUSD", "USDE", "PYUSD",
-}
-_SPOT_LEVERAGED_SUFFIXES = ("UP", "DOWN", "BULL", "BEAR")
-
-
-def fetch_spot_snapshot(client: BinanceClient, max_workers: int = 1) -> dict[str, Any]:
-    """Snapshot Spot público (api.binance.com): exchangeInfo + ticker
-    24h de todos os pares + bookTicker. Pesos Spot são separados dos
-    de Futuros; são 3 chamadas por scan, sem retry em erro."""
-    paths = {
-        "exchange": "/api/v3/exchangeInfo",
-        "tickers": "/api/v3/ticker/24hr",
-        "books": "/api/v3/ticker/bookTicker",
-    }
-    if max_workers > 1:
-        with ThreadPoolExecutor(max_workers=min(max_workers, len(paths))) as pool:
-            futures = {pool.submit(client.public_get, path): key
-                       for key, path in paths.items()}
-            results = {}
-            for future in as_completed(futures):
-                results[futures[future]] = future.result()
-        exchange, tickers, books = results["exchange"], results["tickers"], results["books"]
-    else:
-        exchange = client.public_get(paths["exchange"])
-        tickers = client.public_get(paths["tickers"])
-        books = client.public_get(paths["books"])
-    raw_symbols = [x for x in exchange.get("symbols", []) if isinstance(x, dict)]
-    return {
-        "rules": {x["symbol"]: SymbolRules.from_exchange_info(x)
-                  for x in raw_symbols if "symbol" in x},
-        "raw": {x["symbol"]: x for x in raw_symbols if "symbol" in x},
-        "tickers": {t["symbol"]: t for t in tickers if isinstance(t, dict) and "symbol" in t},
-        "books": {b["symbol"]: b for b in books if isinstance(b, dict) and "symbol" in b},
-    }
-
-
-def eligible_spot_symbols(snapshot: dict[str, Any],
-                          futures_symbols: set[str]) -> list[str]:
-    """Pares Spot USDT negociáveis que NÃO existem em Futuros perpétuo."""
-    out = []
-    for symbol, raw in snapshot["raw"].items():
-        base = str(raw.get("baseAsset", ""))
-        if (
-            symbol in futures_symbols
-            or raw.get("status") != "TRADING"
-            or raw.get("quoteAsset") != "USDT"
-            or raw.get("isSpotTradingAllowed") is False
-            or not symbol.endswith("USDT")
-            or base in _SPOT_EXCLUDED_BASES
-            or base.endswith(_SPOT_LEVERAGED_SUFFIXES)
-        ):
-            continue
-        out.append(symbol)
-    return out
-
-
 def fetch_views(client: BinanceClient, symbol: str,
                 klines_path: str = "/fapi/v1/klines") -> dict[str, TimeframeView]:
     views: dict[str, TimeframeView] = {}
@@ -884,30 +823,10 @@ def scan_market_with_rules(client: BinanceClient, deep_limit: int = 28,
                            max_workers: int = 1
                            ) -> tuple[list[Opportunity], list[str],
                                       dict[str, SymbolRules]]:
-    opportunities, notes, rules, _counts = _scan_impl(
-        client, None, deep_limit, derivatives_limit, max_workers)
+    opportunities, notes, rules, _counts = scan_futures_with_counts(
+        client, deep_limit=deep_limit, derivatives_limit=derivatives_limit,
+        max_workers=max_workers)
     return opportunities, notes, rules
-
-
-def scan_all_markets_with_rules(
-        futures_client: BinanceClient, spot_client: BinanceClient,
-        deep_limit: int = 16, derivatives_limit: int = 6,
-        max_workers: int = 8
-) -> tuple[list[Opportunity], list[str], dict[str, SymbolRules],
-           dict[str, Any]]:
-    """Futuros (todos os perpétuos USDT) + Spot USDT sem Futuros.
-
-    Triagem leve de TODOS os pares dos dois mercados (ticker 24h +
-    book), análise profunda multi-timeframe só nos melhores
-    candidatos COMBINADOS (deep_limit no total, BTC/ETH Futuros
-    sempre incluídos). Spot é só para sinal LONG (sem short nem
-    alavancagem — quem filtra é o endpoint de sinal).
-    Se o Spot (api.binance.com) estiver inacessível, o scan de
-    Futuros segue normalmente e counts traz spot_status/spot_error;
-    sem retry em 418/429/451 em nenhum dos mercados.
-    """
-    return _scan_impl(futures_client, spot_client, deep_limit,
-                      derivatives_limit, max_workers)
 
 
 def _pre_score(ticker: dict[str, Any], book: dict[str, Any]) -> Optional[float]:
@@ -922,77 +841,37 @@ def _pre_score(ticker: dict[str, Any], book: dict[str, Any]) -> Optional[float]:
     return math.log10(max(quote_volume, 1)) + min(change, 25) * 0.03 - spread * 120
 
 
-def _scan_impl(client: BinanceClient,
-               spot_client: Optional[BinanceClient],
-               deep_limit: int, derivatives_limit: int,
-               max_workers: int
-               ) -> tuple[list[Opportunity], list[str],
-                          dict[str, SymbolRules], dict[str, Any]]:
-    """Scanner público (sem chave, sem ordens).
+def scan_futures_with_counts(
+        client: BinanceClient, deep_limit: int = 12,
+        derivatives_limit: int = 6, max_workers: int = 8
+) -> tuple[list[Opportunity], list[str], dict[str, SymbolRules],
+           dict[str, Any]]:
+    """Scanner público SÓ de Futuros: todos os perpétuos USDT.
 
-    max_workers > 1 paraleliza as chamadas públicas com threads — usado
-    na Vercel Function, onde o tempo por invocação é curto. Erros
-    418/429/451 de Futuros propagam na hora (sem retry); erros do Spot
-    só desligam a parte Spot (counts.spot_status), sem quebrar Futuros.
+    Triagem leve de todos os contratos (ticker 24h + book), análise
+    profunda multi-timeframe só nos melhores (deep_limit, BTC/ETH
+    sempre incluídos). Sem chave, sem ordens. Erros 418/429/451
+    propagam na hora, sem retry.
     """
     snapshot = fetch_market_snapshot(client, max_workers=max_workers)
     symbols = eligible_symbols(snapshot)
     notes = [f"{len(symbols)} contratos perpétuos USDT em negociação avaliados na triagem inicial."]
     counts: dict[str, Any] = {
         "futures_pairs_triaged": len(symbols),
-        "spot_only_pairs_triaged": 0,
         "deep_analyzed": 0,
-        "futures_deep": 0,
-        "spot_deep": 0,
-        "spot_status": "not_requested",
     }
 
-    spot_snapshot: Optional[dict[str, Any]] = None
-    spot_symbols: list[str] = []
-    if spot_client is not None:
-        try:
-            spot_snapshot = fetch_spot_snapshot(spot_client,
-                                                max_workers=max_workers)
-            spot_symbols = eligible_spot_symbols(spot_snapshot, set(symbols))
-            counts["spot_only_pairs_triaged"] = len(spot_symbols)
-            counts["spot_status"] = "ok"
-            notes.append(
-                f"{len(spot_symbols)} pares Spot USDT sem Futuros "
-                "avaliados na triagem inicial.")
-        except BinanceError as exc:
-            counts["spot_status"] = "unavailable"
-            counts["spot_error"] = (f"binance_http_{exc.status}"
-                                    if exc.status else "binance_error")
-            notes.append(
-                "Spot indisponível neste scan "
-                f"({counts['spot_error']}); sinal segue só com Futuros.")
-            spot_snapshot = None
-            spot_symbols = []
-        except Exception as exc:
-            counts["spot_status"] = "unavailable"
-            counts["spot_error"] = f"network_error_{type(exc).__name__}"
-            notes.append(
-                "Spot indisponível neste scan "
-                f"({counts['spot_error']}); sinal segue só com Futuros.")
-            spot_snapshot = None
-            spot_symbols = []
-
-    # Regime geral: BTC + ETH em 4h/1h. As views são reusadas na análise
-    # profunda (BTC/ETH sempre entram como candidatos), sem repetir klines.
+    # Regime geral: BTC + ETH. Views reusadas na profunda (sem repetir klines).
     regime = 0.0
     benchmark_change: dict[str, float] = {}
     benchmark_views: dict[str, dict[str, TimeframeView]] = {}
-
-    def _regime_views(bench: str) -> dict[str, TimeframeView]:
-        return fetch_views(client, bench)
-
     benches = ["BTCUSDT", "ETHUSDT"]
     for bench in benches:
         ticker = snapshot["tickers"].get(bench, {})
         benchmark_change[bench] = float(ticker.get("priceChangePercent", 0) or 0) / 100.0
     if max_workers > 1:
         with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = {pool.submit(_regime_views, b): b for b in benches}
+            futures = {pool.submit(fetch_views, client, b): b for b in benches}
             for future in as_completed(futures):
                 bench = futures[future]
                 try:
@@ -1006,7 +885,7 @@ def _scan_impl(client: BinanceClient,
     else:
         for bench in benches:
             try:
-                benchmark_views[bench] = _regime_views(bench)
+                benchmark_views[bench] = fetch_views(client, bench)
             except BinanceError as exc:
                 if exc.status in (418, 429, 451):
                     raise
@@ -1020,62 +899,34 @@ def _scan_impl(client: BinanceClient,
     regime = clamp(regime / 2.0, -1, 1)
     notes.append(f"Regime BTC/ETH: {regime:+.2f} (-1 baixa, +1 alta).")
 
-    # Triagem combinada: melhores dos dois mercados vão à profunda.
-    ranked: list[tuple[float, str, str]] = []  # (pre_score, market, symbol)
+    ranked: list[tuple[float, str]] = []
     for symbol in symbols:
         score = _pre_score(snapshot["tickers"].get(symbol, {}),
                            snapshot["books"].get(symbol, {}))
         if score is not None:
-            ranked.append((score, "futures", symbol))
-    if spot_snapshot is not None:
-        for symbol in spot_symbols:
-            score = _pre_score(spot_snapshot["tickers"].get(symbol, {}),
-                               spot_snapshot["books"].get(symbol, {}))
-            if score is not None:
-                ranked.append((score, "spot", symbol))
-    ranked.sort(key=lambda item: item[0], reverse=True)
-    candidates: list[tuple[str, str]] = [(m, s) for _, m, s in ranked[:deep_limit]]
+            ranked.append((score, symbol))
+    ranked.sort(reverse=True)
+    candidates = [s for _, s in ranked[:deep_limit]]
     for major in ("BTCUSDT", "ETHUSDT"):
-        if major in symbols and ("futures", major) not in candidates:
-            candidates.append(("futures", major))
+        if major in symbols and major not in candidates:
+            candidates.append(major)
     counts["deep_analyzed"] = len(candidates)
-    counts["futures_deep"] = sum(1 for m, _ in candidates if m == "futures")
-    counts["spot_deep"] = sum(1 for m, _ in candidates if m == "spot")
-    notes.append(
-        f"{len(candidates)} candidatos passaram para análise profunda "
-        f"multi-timeframe ({counts['futures_deep']} Futuros, "
-        f"{counts['spot_deep']} Spot).")
-    # Derivativos só nos primeiros Futuros da lista combinada.
-    derivatives_symbols = {
-        s for m, s in candidates if m == "futures"}
-    derivatives_symbols = set(
-        [s for m, s in candidates if m == "futures"][:derivatives_limit])
+    notes.append(f"{len(candidates)} candidatos passaram para análise profunda multi-timeframe.")
+    derivatives_symbols = set(candidates[:derivatives_limit])
 
-    def _evaluate(market: str, symbol: str
-                  ) -> tuple[Optional[Opportunity], Optional[str]]:
-        is_spot = market == "spot"
-        snap = spot_snapshot if is_spot else snapshot
-        assert snap is not None
-        ticker = snap["tickers"].get(symbol, {})
-        book = snap["books"].get(symbol, {})
+    def _evaluate(symbol: str) -> tuple[Optional[Opportunity], Optional[str]]:
+        ticker = snapshot["tickers"].get(symbol, {})
+        premium = snapshot["premiums"].get(symbol, {})
+        book = snapshot["books"].get(symbol, {})
         bid = float(book.get("bidPrice", 0) or 0)
         ask = float(book.get("askPrice", 0) or 0)
         spread = (ask - bid) / ((ask + bid) / 2) if bid > 0 and ask > bid else 1.0
-        views = benchmark_views.get(symbol) if not is_spot else None
+        views = benchmark_views.get(symbol)
         if views is None:
             try:
-                if is_spot:
-                    assert spot_client is not None
-                    views = fetch_views(spot_client, symbol,
-                                        klines_path="/api/v3/klines")
-                else:
-                    views = fetch_views(client, symbol)
+                views = fetch_views(client, symbol)
             except BinanceError as exc:
                 if exc.status in (418, 429, 451):
-                    if is_spot:
-                        # Spot banido/restrito não quebra Futuros.
-                        return None, (f"Spot {symbol}: klines recusadas "
-                                      f"(binance_http_{exc.status}), sem retry.")
                     raise
                 return None, f"{symbol}: klines indisponíveis ({exc})."
             except Exception as exc:
@@ -1083,23 +934,19 @@ def _scan_impl(client: BinanceClient,
         if "1h" not in views or "4h" not in views:
             return None, None
         oi_change = long_short = taker = None
-        funding = 0.0
-        if not is_spot:
-            premium = snapshot["premiums"].get(symbol, {})
-            funding = float(premium.get("lastFundingRate", 0) or 0)
-            if symbol in derivatives_symbols:
-                oi_change, long_short, taker = derivatives_context(client, symbol)
+        if symbol in derivatives_symbols:
+            oi_change, long_short, taker = derivatives_context(client, symbol)
         change = float(ticker.get("priceChangePercent", 0) or 0) / 100.0
         relative = change - benchmark_change.get("BTCUSDT", 0.0)
         opp = score_symbol(
             symbol=symbol, views=views, regime=regime,
-            relative_strength=relative, funding_rate=funding,
+            relative_strength=relative,
+            funding_rate=float(premium.get("lastFundingRate", 0) or 0),
             oi_change_pct=oi_change, long_short_ratio=long_short,
             taker_ratio=taker,
             quote_volume_24h=float(ticker.get("quoteVolume", 0) or 0),
-            spread_pct=spread, market=market,
+            spread_pct=spread, market="futures",
         )
-        # Preço executável aproximado pelo book, não só fechamento do candle.
         if bid > 0 and ask > 0:
             opp.price = Decimal(str(ask if opp.side == "LONG" else bid))
         return opp, None
@@ -1107,35 +954,27 @@ def _scan_impl(client: BinanceClient,
     opportunities: list[Opportunity] = []
     if max_workers > 1 and len(candidates) > 1:
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = {pool.submit(_evaluate, m, s): (m, s)
-                       for m, s in candidates}
+            futures = {pool.submit(_evaluate, s): s for s in candidates}
             try:
                 for future in as_completed(futures):
-                    opp, note = future.result()  # 418/429/451 Futuros propagam
+                    opp, note = future.result()  # 418/429/451 propagam
                     if note:
                         notes.append(note)
                     if opp is not None:
                         opportunities.append(opp)
             except BaseException:
                 for future in futures:
-                    future.cancel()  # não insistir durante ban/erro fatal
+                    future.cancel()
                 raise
     else:
-        for market, symbol in candidates:
-            opp, note = _evaluate(market, symbol)
+        for symbol in candidates:
+            opp, note = _evaluate(symbol)
             if note:
                 notes.append(note)
             if opp is not None:
                 opportunities.append(opp)
     opportunities.sort(key=lambda item: item.score, reverse=True)
-    # Regras do mesmo snapshot: dimensionar sem refazer exchangeInfo.
-    # Símbolo Spot não existe em Futuros, então a chave não colide.
-    rules = dict(snapshot["rules"])
-    if spot_snapshot is not None:
-        for symbol in spot_symbols:
-            if symbol in spot_snapshot["rules"]:
-                rules[symbol] = spot_snapshot["rules"][symbol]
-    return opportunities, notes, rules, counts
+    return opportunities, notes, snapshot["rules"], counts
 
 
 def print_scan(opportunities: list[Opportunity], notes: list[str], top: int = 10) -> None:

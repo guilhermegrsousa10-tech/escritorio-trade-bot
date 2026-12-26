@@ -487,15 +487,11 @@ sem secret e sem nenhuma chamada assinada.
 - **Cache de 4 minutos** por instância (inclusive para erro
   418/429/451): consulta repetida devolve o mesmo resultado com
   `cached: true` e a idade, sem chamar a Binance de novo. Sem retry.
-- Revisa **todos os pares USDT**: todos os perpétuos de Futuros e
-  os pares Spot USDT que **não existem em Futuros** (triagem leve
-  por ticker 24h dos dois mercados; análise profunda
-  multi-timeframe só nos melhores candidatos combinados). Sinal
-  Spot é só **LONG**, sem short/alavancagem. O JSON traz
-  `market: "futures"|"spot"` e `counts` com quantos pares de cada
-  mercado foram triados; se o Spot estiver inacessível,
-  `counts.spot_status` explica e o sinal de Futuros não quebra.
-  Só manda sinal com
+- Revisa **todos os contratos perpétuos USDT de Futuros** (só
+  Futuros, LONG e SHORT — nada de Spot), com triagem leve de todos
+  e análise profunda multi-timeframe nos melhores. O JSON traz
+  `market: "futures"` e `counts` com quantos contratos foram
+  triados. Só manda sinal com
   **score ≥ 75** (BTC/ETH ≥ 82) e **sem rejeição dura**: esticado
   > 3 ATR da média, RSI 1h extremo (> 78 comprando / < 22 vendendo),
   funding extremo (|funding| > 0,10%), volatilidade anormal no 1h

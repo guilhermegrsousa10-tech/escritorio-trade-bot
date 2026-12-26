@@ -17,14 +17,11 @@ não conhece o RUN_TOKEN. Proteção anti-abuso:
   andamento em vez de disparar vários.
 - Sem retry interno em nenhum erro.
 
-Mercados revisados: TODOS os perpétuos USDT de Futuros e TODOS os
-pares Spot USDT que não existem em Futuros (triagem leve por ticker
-24h dos dois; análise profunda só nos melhores candidatos
-combinados). Sinal Spot é só LONG, sem short/alavancagem, margem =
-notional (teto 5 USDT). O JSON traz market ("futures"/"spot") e
-counts com quantos pares de cada mercado foram triados. Se o Spot
-(api.binance.com) estiver inacessível, counts.spot_status explica e
-o sinal de Futuros segue sem quebrar; sem retry em 418/429/451.
+Mercado revisado: SOMENTE Futuros — todos os contratos perpétuos
+USDT da Binance (LONG e SHORT), que é o que o Guilherme consegue
+operar com USDT. Nada de Spot. O JSON traz market: "futures" e
+counts com quantos contratos foram triados. Sem retry em
+418/429/451.
 
 Critério do sinal (mais duro que o do robô automático, porque quem
 executa é humano, com atraso):
@@ -64,7 +61,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import bot  # noqa: E402
 
-DEEP_LIMIT = 16  # profunda combinada Futuros+Spot
+DEEP_LIMIT = 12
 DERIVATIVES_LIMIT = 6
 MAX_WORKERS = 8
 CLIENT_TIMEOUT_SECONDS = 5
@@ -90,13 +87,10 @@ _cache: dict[str, Any] = {"stored_at": None, "payload": None}
 
 def _default_scan() -> tuple[list[Any], list[str], dict[str, Any], dict[str, Any]]:
     # Sem credenciais de propósito: análise pública, incapaz de operar.
-    # Futuros: todos os perpétuos USDT. Spot: pares USDT que NÃO
-    # existem em Futuros (sinal Spot só LONG, sem alavancagem).
-    futures_client = bot.BinanceClient(timeout=CLIENT_TIMEOUT_SECONDS)
-    spot_client = bot.BinanceClient(timeout=CLIENT_TIMEOUT_SECONDS,
-                                    base_url=bot.SPOT_BASE_URL)
-    return bot.scan_all_markets_with_rules(
-        futures_client, spot_client,
+    # Só Futuros perpétuo USDT (todos os contratos).
+    client = bot.BinanceClient(timeout=CLIENT_TIMEOUT_SECONDS)
+    return bot.scan_futures_with_counts(
+        client,
         deep_limit=DEEP_LIMIT,
         derivatives_limit=DERIVATIVES_LIMIT,
         max_workers=MAX_WORKERS,
@@ -166,48 +160,6 @@ def _signal_id(symbol: str, side: str, now_epoch: float) -> str:
     return f"{symbol}-{side}-{stamp}"
 
 
-SPOT_MAX_NOTIONAL = Decimal("5")  # banca inteira; taxa Spot sai do ativo recebido
-
-
-def _size_spot_long(opp: Any, rules: Any,
-                    stop_distance: Decimal) -> tuple[Optional[Any], list[str]]:
-    """Compra Spot sem alavancagem: margem = notional, risco <= 0,05."""
-    price = opp.price
-    if price <= 0 or stop_distance <= 0:
-        return None, ["preço ou distância do stop inválidos"]
-    stop_pct = stop_distance / price
-    if stop_pct < Decimal("0.002"):
-        return None, ["stop perto demais do preço (ruído/taxas dominam)"]
-    if stop_pct > Decimal("0.08"):
-        return None, ["stop longe demais para a banca de teste"]
-    desired = RISK_CAP / (stop_pct + bot.ROUND_TRIP_COST_RATE)
-    target = min(max(desired, rules.min_notional), SPOT_MAX_NOTIONAL)
-    quantity = bot.floor_to_step(target / price, rules.step_size)
-    if quantity < rules.min_qty:
-        quantity = bot.ceil_to_step(rules.min_qty, rules.step_size)
-    notional = quantity * price
-    if notional < rules.min_notional:
-        quantity += rules.step_size
-        notional = quantity * price
-    if quantity <= 0 or notional < rules.min_notional:
-        return None, [f"não atinge o notional mínimo de "
-                      f"{bot.fmt_decimal(rules.min_notional)} USDT"]
-    if notional > SPOT_MAX_NOTIONAL:
-        return None, ["notional mínimo acima do teto Spot da banca de 5 USDT"]
-    estimated_risk = notional * (stop_pct + bot.ROUND_TRIP_COST_RATE)
-    if estimated_risk > RISK_CAP:
-        return None, [f"risco mínimo estimado {estimated_risk:.3f} USDT "
-                      f"acima do teto {bot.fmt_decimal(RISK_CAP)} USDT"]
-    stop_price = bot.round_to_tick(price - stop_distance, rules.tick_size, "down")
-    tp_price = bot.round_to_tick(
-        price + stop_distance * TAKE_PROFIT_R, rules.tick_size, "up")
-    if stop_price <= 0 or tp_price <= 0:
-        return None, ["stop/alvo resultou em preço inválido"]
-    sized = bot.SizedOrder(quantity, notional, 1, notional,
-                           estimated_risk, stop_price, tp_price)
-    return sized, []
-
-
 def build_signal_payload(
     opportunities: list[Any],
     notes: list[str],
@@ -240,10 +192,6 @@ def build_signal_payload(
         minimum = score_min_signal(opp.symbol)
         if opp.score < minimum:
             continue
-        if getattr(opp, "market", "futures") == "spot" and opp.side != "LONG":
-            sizing_reasons.append(
-                f"{opp.symbol}: Spot só sinal LONG (sem short/alavancagem)")
-            continue
         if hard_rejections(opp):
             continue
         rules = rules_by_symbol.get(opp.symbol)
@@ -253,12 +201,9 @@ def build_signal_payload(
         # Mesmo stop do robô automático: 1,25x ATR 1h, piso de 0,35%.
         stop_distance = max(opp.atr_value * Decimal("1.25"),
                             opp.price * Decimal("0.0035"))
-        if getattr(opp, "market", "futures") == "spot":
-            sized, reasons = _size_spot_long(opp, rules, stop_distance)
-        else:
-            sized, reasons = bot.size_order(
-                rules, opp.side, opp.price, stop_distance, BANKROLL,
-                risk_cap_override=RISK_CAP, take_profit_r=TAKE_PROFIT_R)
+        sized, reasons = bot.size_order(
+            rules, opp.side, opp.price, stop_distance, BANKROLL,
+            risk_cap_override=RISK_CAP, take_profit_r=TAKE_PROFIT_R)
         if sized is None:
             sizing_reasons.append(
                 f"{opp.symbol}: dimensionamento recusou — {'; '.join(reasons)}")
@@ -294,7 +239,7 @@ def build_signal_payload(
             "rr": 5,
             "risk_pct": RISK_PCT,
             "leverage": sized.leverage,
-            "margin_mode": ("spot" if getattr(opp, "market", "futures") == "spot" else "isolated"),
+            "margin_mode": "isolated",
             "margin_usdt": round(float(sized.margin), 4),
             "notional_usdt": round(float(sized.notional), 4),
             "quantity": bot.fmt_decimal(sized.quantity),
@@ -307,11 +252,8 @@ def build_signal_payload(
                 "Execução manual: confira o preço no app antes de entrar; "
                 f"se passar de {ENTRY_VALID_MINUTES} min ou o preço andar "
                 "muito, não entre e peça um sinal novo.",
-                ("Spot sem alavancagem: compre e coloque stop loss/"
-                 "take profit (OCO) logo depois."
-                 if getattr(opp, "market", "futures") == "spot" else
-                 "Margem isolada e 1 posição por vez; coloque stop loss e "
-                 "take profit logo depois de abrir."),
+                "Margem isolada e 1 posição por vez; coloque stop loss e "
+                "take profit logo depois de abrir.",
                 "Risco estimado inclui taxas/slippage aproximados; "
                 "slippage real pode ser maior. Sem promessa de lucro.",
             ],
