@@ -402,6 +402,12 @@ class BinanceClient:
             server_ms = int(data.get("serverTime", 0))
             if server_ms:
                 self._time_offset_ms = server_ms - int(time.time() * 1000)
+        except BinanceError as exc:
+            if exc.status in (418, 429, 451):
+                # Ban/restrição de IP: parar aqui, nunca seguir chamando
+                # endpoints assinados durante o ban (sem retry).
+                raise
+            self._time_offset_ms = 0
         except Exception:
             self._time_offset_ms = 0
 
@@ -787,6 +793,17 @@ def derivatives_context(client: BinanceClient, symbol: str) -> tuple[Optional[fl
 def scan_market(client: BinanceClient, deep_limit: int = 28,
                 derivatives_limit: int = 16,
                 max_workers: int = 1) -> tuple[list[Opportunity], list[str]]:
+    opportunities, notes, _rules = scan_market_with_rules(
+        client, deep_limit=deep_limit, derivatives_limit=derivatives_limit,
+        max_workers=max_workers)
+    return opportunities, notes
+
+
+def scan_market_with_rules(client: BinanceClient, deep_limit: int = 28,
+                           derivatives_limit: int = 16,
+                           max_workers: int = 1
+                           ) -> tuple[list[Opportunity], list[str],
+                                      dict[str, SymbolRules]]:
     """Scanner público (sem chave, sem ordens).
 
     max_workers > 1 paraleliza as chamadas públicas com threads — usado
@@ -919,7 +936,8 @@ def scan_market(client: BinanceClient, deep_limit: int = 28,
             if opp is not None:
                 opportunities.append(opp)
     opportunities.sort(key=lambda item: item.score, reverse=True)
-    return opportunities, notes
+    # Regras do mesmo snapshot: dimensionar sem refazer exchangeInfo.
+    return opportunities, notes, snapshot["rules"]
 
 
 def print_scan(opportunities: list[Opportunity], notes: list[str], top: int = 10) -> None:
@@ -963,6 +981,12 @@ def account_state(client: BinanceClient) -> dict[str, Any]:
     }
 
 
+def hedge_mode_enabled(client: BinanceClient) -> bool:
+    """True se a conta está em Hedge Mode (robô recusa; usar One-way)."""
+    dual = client.signed_get("/fapi/v1/positionSide/dual")
+    return isinstance(dual, dict) and dual.get("dualSidePosition") in (True, "true")
+
+
 def realized_today(client: BinanceClient, now: Optional[datetime] = None) -> Decimal:
     now = now or datetime.now(TZ_BR)
     start = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -1000,8 +1024,19 @@ def run_check(client: BinanceClient) -> int:
 
 
 # ----------------------------------------------------------------- execução
-def client_order_id(prefix: str, symbol: str) -> str:
-    bucket = datetime.now(timezone.utc).strftime("%Y%m%d%H%M")
+def client_order_id(prefix: str, symbol: str,
+                    now: Optional[datetime] = None) -> str:
+    """ID determinístico por janela de 5 minutos (o ritmo do cron).
+
+    Se o cron repetir a mesma execução dentro da janela, a Binance
+    rejeita o clientOrderId duplicado e o robô consulta a ordem
+    existente em vez de abrir outra. A trava principal continua sendo
+    a conferência de posição/ordens abertas antes de entrar.
+    """
+    now = now or datetime.now(timezone.utc)
+    bucket_dt = now.replace(minute=(now.minute // 5) * 5, second=0,
+                            microsecond=0)
+    bucket = bucket_dt.strftime("%Y%m%d%H%M")
     digest = hashlib.sha256(f"{prefix}:{symbol}:{bucket}".encode()).hexdigest()[:8]
     return f"etb-{prefix}-{bucket}-{digest}"[:36]
 
@@ -1039,6 +1074,13 @@ def place_market_entry(client: BinanceClient, opp: Opportunity, sized: SizedOrde
         if found:
             return found
         raise
+    except BinanceError as exc:
+        # Retry do cron na mesma janela: ID determinístico já existe.
+        if "duplicate" in str(exc).lower():
+            found = query_order_by_client_id(client, opp.symbol, cid)
+            if found:
+                return found
+        raise
 
 
 def place_protection(client: BinanceClient, opp: Opportunity, quantity: Decimal,
@@ -1057,6 +1099,12 @@ def place_protection(client: BinanceClient, opp: Opportunity, quantity: Decimal,
         found = query_algo_by_client_id(client, cid)
         if found:
             return found
+        raise
+    except BinanceError as exc:
+        if "duplicate" in str(exc).lower():
+            found = query_algo_by_client_id(client, cid)
+            if found:
+                return found
         raise
 
 
@@ -1092,18 +1140,26 @@ def close_position_market(client: BinanceClient, symbol: str, side: str, quantit
 
 
 def execute_opportunity(client: BinanceClient, opp: Opportunity, rules: SymbolRules,
-                        available: Decimal) -> bool:
+                        available: Decimal) -> dict[str, Any]:
+    """Abre 1 posição com stop+alvo, ou recusa. Retorna outcome estruturado.
+
+    Nunca imprime saldo/IDs. Se a proteção falhar, tenta fechar na hora
+    e confirma pela conta; se nem fechar der, outcome urgente para
+    intervenção manual (posição aberta sem proteção).
+    """
+    base: dict[str, Any] = {"symbol": opp.symbol, "side": opp.side,
+                            "score": opp.score,
+                            "score_min": score_min_for(opp.symbol)}
     stop_distance = max(opp.atr_value * Decimal("1.25"), opp.price * Decimal("0.0035"))
     sized, reasons = size_order(rules, opp.side, opp.price, stop_distance, available)
     opp.sized = sized
     if not sized:
         print(f"{opp.symbol}: recusado no dimensionamento — {'; '.join(reasons)}")
-        return False
+        return {**base, "outcome": "sizing_rejected", "reasons": reasons}
     # Modo hedge muda positionSide/reduceOnly: recusar em vez de improvisar.
-    dual = client.signed_get("/fapi/v1/positionSide/dual")
-    if isinstance(dual, dict) and dual.get("dualSidePosition") in (True, "true"):
+    if hedge_mode_enabled(client):
         print("Conta em Hedge Mode: robô recusa operar. Use One-way Mode para este teste.")
-        return False
+        return {**base, "outcome": "hedge_mode_refused"}
     try:
         client.signed_write("POST", "/fapi/v1/marginType",
                             {"symbol": opp.symbol, "marginType": "ISOLATED"})
@@ -1136,19 +1192,34 @@ def execute_opportunity(client: BinanceClient, opp: Opportunity, rules: SymbolRu
         stop_order = place_protection(client, opp, executed, "STOP_MARKET", stop, "stop")
         target_order = place_protection(client, opp, executed, "TAKE_PROFIT_MARKET", target, "target")
     except Exception as exc:
-        print(f"ERRO ao proteger posição ({exc}). Tentando fechar imediatamente.")
+        print(f"ERRO ao proteger posição ({type(exc).__name__}). Tentando fechar imediatamente.")
         cancel_algo(client, opp.symbol, stop_order)
         cancel_algo(client, opp.symbol, target_order)
-        close_position_market(client, opp.symbol, opp.side, executed)
-        state = account_state(client)
+        try:
+            close_position_market(client, opp.symbol, opp.side, executed)
+            state = account_state(client)
+        except Exception:
+            return {**base, "outcome": "protection_failed_position_open",
+                    "urgent": True,
+                    "message": "Proteção falhou e não deu para confirmar o "
+                               "fechamento: verificar a conta manualmente já."}
         still_open = [p for p in state["positions"] if p.get("symbol") == opp.symbol]
         if still_open:
-            raise BinanceError("Proteção falhou e a posição continua aberta: intervenção manual urgente.") from exc
+            return {**base, "outcome": "protection_failed_position_open",
+                    "urgent": True,
+                    "message": "Proteção falhou e a posição continua aberta: "
+                               "intervenção manual urgente."}
         print("Posição fechada por segurança após falha de proteção.")
-        return False
+        return {**base, "outcome": "protection_failed_closed"}
     print(f"Operação aberta e protegida: {opp.symbol} {opp.side} (detalhes omitidos em log público).")
-    return True
-
+    return {**base, "outcome": "opened_protected",
+            "quantity": fmt_decimal(executed),
+            "notional_usdt": float(sized.notional),
+            "leverage": sized.leverage,
+            "margin_usdt": float(sized.margin),
+            "estimated_risk_usdt": float(sized.estimated_risk),
+            "stop_price": fmt_decimal(stop),
+            "take_profit_price": fmt_decimal(target)}
 
 def run_scan(client: BinanceClient, trading_enabled: bool) -> int:
     opportunities, notes = scan_market(client)

@@ -299,8 +299,9 @@ O repositório já está preparado, sem mexer em Render/Railway:
    - `RUN_TOKEN`: **o mesmo valor** já usado no Render e no secret
      do GitHub. Nunca mandar no chat.
    - `TRADING_ENABLED`: `false`.
-   - `BINANCE_API_KEY` e `BINANCE_PRIVATE_KEY`: **não cadastrar**
-     por enquanto — este teste é só leitura pública, sem operar.
+   - `BINANCE_API_KEY` e `BINANCE_PRIVATE_KEY`: cadastrar só na
+     etapa da chave API (seção "Execução na Vercel" abaixo), depois
+     do scan aprovado. Nunca no chat.
 5. Tocar em **Deploy** e esperar terminar.
 6. Conferir a região: **Settings → Functions → Function Region**
    tem que estar **Singapore (`sin1`)** — o `vercel.json` já força
@@ -309,11 +310,11 @@ O repositório já está preparado, sem mexer em Render/Railway:
    teste (e EUA é região restrita para a Binance).
 7. Abrir no navegador `https://SEU-PROJETO.vercel.app/api/health`:
    tem que responder `{"status": "ok"}`.
-8. **Não religar o cron/workflow ainda.** O teste único chamando
-   `POST /api/binance_test` já passou (200 em 25/12/2026). O próximo
-   passo é **um** disparo manual único do GitHub (Run workflow, uma
-   vez) chamando `POST /api/scan` com o token, para conferir o scan
-   completo e a duração — só depois disso decidir o agendamento.
+8. O teste único (`POST /api/binance_test`, 200) e o scan completo
+   (`POST /api/scan`, ok em 1,44s) já passaram ao vivo em
+   25/12/2026. O próximo passo é a etapa da chave API + check
+   somente leitura (seção "Execução na Vercel" abaixo), ainda com
+   trading desligado.
 
 ### Como ler o resultado do teste único
 
@@ -349,10 +350,11 @@ O repositório já está preparado, sem mexer em Render/Railway:
 ## Teste do scan e o despertador no GitHub
 
 O workflow `.github/workflows/bot.yml` acorda o executor a cada
-5 minutos (token num secret do GitHub, nunca no arquivo). Ele foi
-religado só para o teste único da Vercel, que passou com HTTP 200.
-Antes de deixar o agendamento rodando, testar o scan completo
-**uma vez**:
+5 minutos (token num secret do GitHub, nunca no arquivo). O scan
+completo foi testado ao vivo em 25/12/2026 às 21:32 (São Paulo) e
+**passou**: `ok: true`, 1,44s, 517 contratos triados, 12 candidatos
+na análise profunda, melhor ATUSDT LONG score 81. Trading continuou
+desligado nesse teste (só leitura pública).
 
 1. Trocar a URL do workflow para `POST /api/scan` no domínio da
    Vercel (código inteiro na conversa com o Muse; o trecho central
@@ -385,6 +387,94 @@ O trecho que acorda o executor no workflow é mais ou menos assim:
 Isso **não é HFT**: entre uma execução e outra o mercado anda sozinho,
 protegido apenas pelo stop/alvo já colocados na Binance. O GitHub pode
 atrasar o agendamento em horários de pico.
+
+## Execução na Vercel: chave API, check e como ligar
+
+Endpoints novos (todos `POST` + header `X-Run-Token`, região `sin1`):
+
+- `api/check.py` — `POST /api/check`: **somente leitura assinada**.
+  Saldo Futuros USDT, posições, modo one-way/hedge, ordens abertas e
+  condicionais, resultado do dia e trava diária. Nenhuma ordem sai
+  daqui. Sem secrets: `503 binance_secrets_not_configured`, sem
+  chamar a Binance. Atenção: a resposta mostra o saldo (é para o
+  dono conferir); se chamar pelo workflow em repositório público, o
+  log fica público.
+- `api/run.py` — `POST /api/run`: execução do cron. **Só opera** se
+  `TRADING_ENABLED` for exatamente `true` **e** os secrets
+  estiverem cadastrados; senão responde `trading_enabled: false`
+  sem chamar a Binance e sem ordens.
+
+### Etapa da chave API (pelo celular)
+
+1. Abrir `https://escritorio-trade-bot.vercel.app/gerar-chave.html`
+   e gerar o par Ed25519 **no próprio aparelho** (a página não
+   envia nada para a rede). Gerar uma vez só e usar o par do mesmo
+   clique.
+2. Copiar a **chave pública** para a Binance: app → **Mais →
+   Gerenciamento de API → Criar API** autogerada Ed25519, colando a
+   pública. Permissões: **Leitura + Futuros ligados; Saque e
+   Transferência desligados**.
+3. Na Vercel (**Settings → Environment Variables**), cadastrar:
+   - `BINANCE_API_KEY` = API Key ID que a Binance mostrar;
+   - `BINANCE_PRIVATE_KEY` = chave privada inteira da página
+     (com `-----BEGIN PRIVATE KEY-----` e o fim).
+   Nunca mandar chave privada no chat/WhatsApp/print.
+4. Fazer **redeploy** na Vercel (variável nova só vale depois do
+   redeploy) e fechar a página geradora.
+5. Rodar o **check uma vez** (workflow manual chamando
+   `POST /api/check`, mesmo desenho do scan): tem que voltar
+   `ok: true`, saldo ~5 USDT, nenhuma posição inesperada,
+   `position_mode: "one_way"` e `daily_loss_lock: false`.
+   Trading continua desligado nessa etapa.
+
+### Como ligar (só depois do check ok e com decisão do dono)
+
+1. Na Vercel, trocar `TRADING_ENABLED` para `true` e fazer redeploy.
+2. Apontar o workflow do GitHub para `POST /api/run` a cada
+   5 minutos (código inteiro na conversa com o Muse; o passo
+   central é o `curl` para `/api/run` com o header `X-Run-Token`
+   vindo do secret `RUN_TOKEN`, igual ao do scan).
+3. Acompanhar os primeiros logs: `outcome` diz o que aconteceu
+   (`opened_protected`, `no_opportunity`, `already_open`,
+   `daily_loss_lock`, `hedge_mode_refused`, `sizing_rejected`,
+   `protection_failed_closed`, `binance_http_418`...). O log do
+   `/api/run` não mostra saldo.
+
+### Como desligar rápido
+
+- **Jeito principal:** na Vercel, `TRADING_ENABLED=false` +
+  redeploy. A partir daí o `/api/run` responde
+  `trading_disabled` e não chama a Binance.
+- **Jeito imediato:** no GitHub, **Actions → Escritório de Trade
+  Bot → três pontinhos → Disable workflow** (para o despertador).
+- Desligar **não fecha** posição aberta: stop/alvo já colocados
+  continuam valendo na Binance. Para sair na hora, fechar a posição
+  manualmente no app da Binance.
+
+### Como o /api/run se protege (stateless)
+
+Nada é guardado entre chamadas: cada execução reconstrói o estado
+da Binance (saldo, posições, ordens, modo, resultado realizado do
+dia incluindo taxas e funding, dia no fuso de São Paulo). Recusa
+Hedge Mode, posição/ordem já aberta (uma por vez) e trava diária
+de −0,50 USDT. Só entra com score ≥ 72 (BTC/ETH ≥ 82), margem
+isolada, risco estimado ≤ 0,10 USDT (0,25 BTC/ETH), margem ≤ 2,50
+USDT e metade do saldo, stop+alvo via Algo Order `reduceOnly`
+logo após a entrada; se a proteção falhar, fecha na hora e
+confirma pela conta (`protection_failed_position_open` = verificar
+manualmente já). `clientOrderId` determinístico por janela de
+5 minutos evita duplicidade em retry do cron. Em 429/418/451 não
+há retry interno — e como o prazo do ban não persiste entre
+chamadas, durante um ban o workflow deve ficar desativado até o
+`banned_until` passar.
+
+Riscos honestos: alavancagem pode perder rápido; score é
+heurística, não previsão; slippage pode superar o estimado; IP
+compartilhado da Vercel pode ser banido de novo; entre execuções
+(5 min) quem protege é só o stop/alvo na Binance; elegibilidade
+da conta pela residência real/KYC continua pré-requisito (sem
+VPN/proxy nem país falso). Sem promessa de lucro.
+
 
 ## Como rodar manualmente (local)
 
