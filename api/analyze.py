@@ -41,7 +41,7 @@ MAX_WORKERS = 8
 
 # Mesmos cortes de rejeição dura do sinal manual (api/signal.py),
 # para o Muse explicar por que um score alto ainda não é sinal.
-MAX_STRETCHED_ATR = 3.0
+MAX_STRETCHED_ATR = 2.5
 RSI_LONG_MAX = 78.0
 RSI_SHORT_MIN = 22.0
 MAX_ABS_FUNDING = 0.0010         # 0,10%
@@ -78,8 +78,10 @@ def _default_analyze(symbols: list[str]):
 
 
 def score_min_signal(symbol: str) -> float:
+    # Mesmo corte do sinal manual (api/signal.py): BTC/ETH 78
+    # desde a calibração de 2026-12-25; comum 75.
     if symbol in {"BTCUSDT", "ETHUSDT"}:
-        return bot.MAJOR_SCORE_MIN
+        return 78.0
     return 75.0
 
 
@@ -87,7 +89,7 @@ def hard_rejections(opp: Any) -> list[str]:
     out: list[str] = []
     stretched = float(getattr(opp, "stretched_atr", 0.0) or 0.0)
     if stretched > MAX_STRETCHED_ATR:
-        out.append(f"esticado da média ({stretched:.1f} ATR > 3)")
+        out.append(f"esticado da média ({stretched:.1f} ATR > 2,5)")
     rsi_1h = float(getattr(opp, "rsi_1h", 50.0) or 50.0)
     if opp.side == "LONG" and rsi_1h > RSI_LONG_MAX:
         out.append(f"RSI 1h extremo para compra ({rsi_1h:.0f} > 78)")

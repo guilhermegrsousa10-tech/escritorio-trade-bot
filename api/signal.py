@@ -28,8 +28,10 @@ critério de sinal não muda para elas. Sem retry em 418/429/451.
 
 Critério do sinal (mais duro que o do robô automático, porque quem
 executa é humano, com atraso):
-- Score >= 75 (BTC/ETH >= 82, "só nas melhores").
-- Sem rejeição dura: esticado > 3 ATR da média, RSI 1h extremo
+- Score >= 75 (BTC/ETH >= 78; calibração de 2026-12-25 mostrou
+  que o corte 82 era raro demais e não se pagava).
+- Sem rejeição dura: esticado > 2,5 ATR da média (calibração:
+  perseguir ativo esticado/score altíssimo foi o pior bucket), RSI 1h extremo
   (> 78 comprando / < 22 vendendo), funding extremo
   (|funding| > 0,10%), volatilidade anormal no 1h (ATR > 4,5%) ou
   timeframes em conflito.
@@ -42,7 +44,8 @@ executa é humano, com atraso):
   NUNCA é furado: se o notional mínimo do símbolo impedir risco tão
   baixo (caso típico de BTC/ETH), o candidato é recusado e, sem
   outro elegível, signal vem null com o motivo.
-- Alvo a 5R (RR 1:5): take profit = 5x a distância do stop, antes
+- Alvo a 4R (RR 1:4, escolhido por Guilherme em 2026-12-25):
+  take profit = 4x a distância do stop, antes
   do arredondamento de tick.
 
 signal_id determinístico (símbolo+lado+janela de 15 min UTC) para o
@@ -73,13 +76,15 @@ MAX_WORKERS = 8
 CLIENT_TIMEOUT_SECONDS = 5
 
 CACHE_TTL_SECONDS = 240          # 4 minutos por instância
-SIGNAL_SCORE_MIN = 75.0          # comum; BTC/ETH usam 82 (bot.MAJOR_SCORE_MIN)
+SIGNAL_SCORE_MIN = 75.0          # comum
+MAJOR_SIGNAL_SCORE_MIN = 78.0    # BTC/ETH no sinal manual (era 82;
+                                 # robô automático mantém bot.MAJOR_SCORE_MIN)
 ENTRY_VALID_MINUTES = 10
 BANKROLL = bot.TEST_BANKROLL     # padrão 5 USDT sem ?bankroll=
 BANKROLL_MIN = Decimal("1")
 BANKROLL_MAX = Decimal("100000")
 RISK_PCT = 1                     # 1% da banca por sinal
-TAKE_PROFIT_R = Decimal("5")     # RR 1:5
+TAKE_PROFIT_R = Decimal("4")     # RR 1:4 (escolha de Guilherme, 2026-12-25)
 # Taxas estimadas ida+volta (taker 0,05% x2). O risco total
 # (stop + taxas) nunca passa de 1% da banca informada: com banca
 # de 5 USDT, contrato comum com notional mínimo de 5 USDT e stop
@@ -91,7 +96,7 @@ TAKE_PROFIT_R = Decimal("5")     # RR 1:5
 FEE_RATE_ROUND_TRIP = Decimal("0.0010")
 
 # Rejeições duras (sinal manual não sai com nenhuma destas).
-MAX_STRETCHED_ATR = 3.0
+MAX_STRETCHED_ATR = 2.5
 RSI_LONG_MAX = 78.0
 RSI_SHORT_MIN = 22.0
 MAX_ABS_FUNDING = 0.0010         # 0,10%
@@ -115,7 +120,7 @@ def _default_scan() -> tuple[list[Any], list[str], dict[str, Any], dict[str, Any
 
 def score_min_signal(symbol: str) -> float:
     if symbol in {"BTCUSDT", "ETHUSDT"}:
-        return bot.MAJOR_SCORE_MIN
+        return MAJOR_SIGNAL_SCORE_MIN
     return SIGNAL_SCORE_MIN
 
 
@@ -155,7 +160,7 @@ def hard_rejections(opp: Any) -> list[str]:
     out: list[str] = []
     stretched = _stretched_atr(opp)
     if stretched > MAX_STRETCHED_ATR:
-        out.append(f"esticado da média ({stretched:.1f} ATR > 3)")
+        out.append(f"esticado da média ({stretched:.1f} ATR > 2,5)")
     rsi_1h = float(getattr(opp, "rsi_1h", 50.0) or 50.0)
     if opp.side == "LONG" and rsi_1h > RSI_LONG_MAX:
         out.append(f"RSI 1h extremo para compra ({rsi_1h:.0f} > 78)")
@@ -252,14 +257,14 @@ def build_signal_payload(
             sizing_reasons.append(
                 f"{opp.symbol}: dimensionamento recusou — {'; '.join(reasons)}")
             continue
-        # RR real depois do tick: alvo é 5R; tick grosso pode aparar
-        # um pouco, mas abaixo de 4,5R o sinal não sai.
+        # RR real depois do tick: alvo é 4R; tick grosso pode aparar
+        # um pouco, mas abaixo de 3,5R o sinal não sai.
         risk_dist = abs(opp.price - sized.stop_price)
         reward_dist = abs(sized.take_profit_price - opp.price)
         reward_risk = float(reward_dist / risk_dist) if risk_dist > 0 else 0.0
-        if reward_risk < 4.5:
+        if reward_risk < 3.5:
             sizing_reasons.append(
-                f"{opp.symbol}: RR {reward_risk:.2f} abaixo de 4,5 após tick (alvo 5R)")
+                f"{opp.symbol}: RR {reward_risk:.2f} abaixo de 3,5 após tick (alvo 4R)")
             continue
         valid_until = generated + timedelta(minutes=ENTRY_VALID_MINUTES)
         base["signal"] = {
@@ -281,7 +286,7 @@ def build_signal_payload(
             "take_profit": bot.fmt_decimal(sized.take_profit_price),
             "stop_distance_pct": round(float(risk_dist / opp.price) * 100, 3),
             "reward_risk": round(reward_risk, 2),
-            "rr": 5,
+            "rr": 4,
             "risk_pct": RISK_PCT,
             "leverage": sized.leverage,
             "margin_mode": "isolated",

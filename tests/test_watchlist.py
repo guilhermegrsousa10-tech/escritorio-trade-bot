@@ -127,7 +127,7 @@ class WatchlistSignalCutTest(unittest.TestCase):
         self.assertIsNone(payload["signal"])
         self.assertEqual(payload["watchlist_included"], list(bot.WATCHLIST))
         self.assertEqual(signal_api.score_min_signal("SOLUSDT"), 75.0)
-        self.assertEqual(signal_api.score_min_signal("BTCUSDT"), 82.0)
+        self.assertEqual(signal_api.score_min_signal("BTCUSDT"), 78.0)
 
 
 if __name__ == "__main__":

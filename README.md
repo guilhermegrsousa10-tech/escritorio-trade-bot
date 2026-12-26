@@ -496,8 +496,13 @@ sem secret e sem nenhuma chamada assinada.
   para elas). O JSON traz `market: "futures"`, `counts` com quantos
   contratos foram triados e `watchlist_included` com as famosas
   analisadas; sinal de famosa traz `from_watchlist: true`. Só manda sinal com
-  **score ≥ 75** (BTC/ETH ≥ 82) e **sem rejeição dura**: esticado
-  > 3 ATR da média, RSI 1h extremo (> 78 comprando / < 22 vendendo),
+  **score ≥ 75** (BTC/ETH ≥ 78 desde a calibração de 2026-12-25,
+  que mostrou o corte 82 raro demais e sem se pagar) e **sem
+  rejeição dura**: esticado > 2,5 ATR da média (perseguir ativo
+  esticado/score altíssimo foi o pior bucket histórico; a
+  penalidade de score por esticado também ficou mais forte:
+  começa acima de 2 ATR, 8 pts/ATR, teto de 18), RSI 1h extremo
+  (> 78 comprando / < 22 vendendo),
   funding extremo (|funding| > 0,10%), volatilidade anormal no 1h
   ou timeframes em conflito.
 - Banca atualizável todo dia via `?bankroll=NUMERO`
@@ -509,13 +514,14 @@ sem secret e sem nenhuma chamada assinada.
   `risk_usdt`, e o cache de 4 minutos é separado por banca.
 - Sinal completo para a banca informada: símbolo, lado, score,
   preço atual, entrada a mercado com validade de 10 minutos, stop,
-  alvo a 5R, distância do stop, alavancagem sugerida
+  alvo a 4R, distância do stop, alavancagem sugerida
   (≤ 5x comum, ETH ≤ 10x, BTC ≤ 20x só para o notional mínimo),
   margem isolada, notional, quantidade aproximada respeitando
   `minNotional`/`stepSize`/`tickSize`, motivos e avisos. Risco de
   **1% da banca por sinal** (0,05 USDT na banca padrão de 5,
-  incluindo estimativa de taxas) e alvo a **5R (RR 1:5)**; o JSON
-  traz `risk_pct: 1` e `rr: 5`. O teto de 1% nunca é furado: só
+  incluindo estimativa de taxas) e alvo a **4R (RR 1:4, escolhido
+  por Guilherme em 2026-12-25)**; o JSON traz `risk_pct: 1` e
+  `rr: 4`. O teto de 1% nunca é furado: só
   emite se o notional mínimo do contrato permitir risco total
   (stop + taxas estimadas de 0,10% ida/volta) ≤ 1% da banca —
   ex.: banca de 5, contrato comum de 5 USDT com stop de até

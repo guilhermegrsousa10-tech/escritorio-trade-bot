@@ -692,9 +692,14 @@ def score_symbol(
         reasons.append(f"4h tendência {views['4h'].trend:+.2f}")
     reasons.append(f"funding {funding_rate*100:+.3f}%")
     # Penalidades de robustez.
+    # Calibração 2026-12-25: score altíssimo (85-90) foi o pior
+    # bucket histórico (-0,227R) = perseguição de ativo esticado.
+    # Penalidade começa mais cedo (>2 ATR), cresce mais rápido
+    # (8 pts/ATR) e tem teto maior (18) para derrubar o score de
+    # quem já andou demais da média.
     stretched = max((v.stretched for v in views.values()), default=0)
-    if stretched > 2.2:
-        penalty = min(12.0, (stretched - 2.2) * 5)
+    if stretched > 2.0:
+        penalty = min(18.0, (stretched - 2.0) * 8)
         score -= penalty
         rejections.append(f"esticado da média ({stretched:.1f} ATR, -{penalty:.0f})")
     if sign * funding_rate > 0.0008:

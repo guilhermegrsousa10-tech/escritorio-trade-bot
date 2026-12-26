@@ -66,13 +66,18 @@ class SignalDecisionTests(unittest.TestCase):
         self.assertEqual(payload["best"]["symbol"], "SOLUSDT")
         self.assertIn("abaixo do corte", payload["reason"])
 
-    def test_btc_precisa_82(self):
+    def test_btc_precisa_78(self):
+        # Calibração 2026-12-25: corte BTC/ETH do sinal manual 82 -> 78.
+        self.assertEqual(signal.score_min_signal("BTCUSDT"), 78.0)
+        self.assertEqual(signal.score_min_signal("ETHUSDT"), 78.0)
+        self.assertEqual(signal.score_min_signal("SOLUSDT"), 75.0)
         _status, payload = _endpoint(
-            [_opp("BTCUSDT", score=81.0, price=Decimal("100000"),
+            [_opp("BTCUSDT", score=77.9, price=Decimal("100000"),
                   atr_value=Decimal("800"))],
             rules={"BTCUSDT": _rules("BTCUSDT", min_notional="50",
                                      tick="0.1", step="0.001")})
         self.assertIsNone(payload["signal"])
+        self.assertIn("abaixo do corte de sinal (78)", payload["reason"])
 
     def test_sinal_completo_valido(self):
         _status, payload = _endpoint([_opp()])
@@ -89,8 +94,9 @@ class SignalDecisionTests(unittest.TestCase):
         price = Decimal(sig["current_price"])
         self.assertLess(stop, price)
         self.assertGreater(target, price)
-        self.assertGreaterEqual(sig["reward_risk"], 4.5)
-        self.assertEqual(sig["rr"], 5)
+        self.assertGreaterEqual(sig["reward_risk"], 3.5)
+        self.assertLessEqual(sig["reward_risk"], 4.5)
+        self.assertEqual(sig["rr"], 4)
         self.assertEqual(sig["risk_pct"], 1)
         self.assertEqual(sig["risk_cap_usdt"], 0.05)
         self.assertLessEqual(sig["leverage"], 5)
@@ -107,7 +113,7 @@ class SignalDecisionTests(unittest.TestCase):
 
     def test_rejeicao_dura_bloqueia_mesmo_score_alto(self):
         cases = [
-            {"stretched_atr": 4.2},                       # esticado > 3 ATR
+            {"stretched_atr": 2.6},                       # esticado > 2,5 ATR
             {"rsi_1h": 80.0},                             # RSI extremo long
             {"funding_rate": -0.00312},                   # funding extremo
             {"atr_pct_1h": 0.06},                         # volatilidade anormal
