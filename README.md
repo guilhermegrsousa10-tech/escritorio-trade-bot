@@ -581,3 +581,12 @@ Vercel Hobby em `sin1`, com uma única requisição pública. Se ela
 - Slippage real pode superar o estimado, principalmente em notícia.
 - Se a Binance mudar endpoints/permissões, o modo `check` deve ser rodado
   antes de qualquer liberação de trading.
+
+## Preço atual (`GET /api/price?symbols=ETHUSDT,BTCUSDT`)
+
+Endpoint público, sem token e sem secrets, só leitura da Binance
+Futuros (ticker price): devolve o preço atual de até 5 símbolos
+USDT validados (`^[A-Z0-9]{2,20}USDT$`), com cache de 30s por
+instância e sem retry em 418/429/451 (`outcome: "binance_http_418"`
+etc.). Serve para o Muse atualizar o Guilherme no chat sobre as
+operações abertas. Não opera e não lê conta nenhuma.
