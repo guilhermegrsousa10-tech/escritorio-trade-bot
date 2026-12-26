@@ -1,0 +1,1 @@
+{"$schema":"https://schema.railpack.com","deploy":{"startCommand":"python server.py"},"provider":"python"}

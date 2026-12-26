@@ -9,14 +9,19 @@ O primeiro teste real rodando direto no **GitHub Actions** retornou
 **Binance HTTP 451**: a Binance recusou o IP/localização do servidor do
 GitHub. Sem VPN/proxy para burlar restrição, o desenho mudou:
 
-- **Render (plano free)** executa o robô de verdade
+- **Render (plano free)** foi o primeiro executor testado
   (`server.py` + `render.yaml` neste repositório). O Blueprint define
   **dois** serviços iguais, só muda a região:
-  - `escritorio-trade-bot` em **Singapore** (principal);
-  - `escritorio-trade-bot-fra` em **Frankfurt** (teste, ver abaixo).
+  - `escritorio-trade-bot` em **Singapore**;
+  - `escritorio-trade-bot-fra` em **Frankfurt**.
+  Os dois receberam **Binance HTTP 418** (ver abaixo), então o próximo
+  teste de executor é o **Railway** (`Procfile` + `railpack.json`
+  neste repositório, passo a passo mais abaixo). O Render continua
+  configurado e não é removido por esse teste.
 - **GitHub Actions** só serve de despertador: a cada **5 minutos** ele
-  chama `POST /run` no Render com um token secreto no header
-  `X-Run-Token`. Quem fala com a Binance é o Render.
+  chama `POST /run` no executor escolhido com um token secreto no
+  header `X-Run-Token`. Quem fala com a Binance é o executor
+  (Render ou Railway), nunca o GitHub.
 
 ### O que aconteceu no primeiro teste real (25/12/2026)
 
@@ -30,8 +35,13 @@ do GitHub foi **desativado** para não ficar chamando durante o ban.
 
 Por isso o Blueprint ganhou o serviço de teste em **Frankfurt**
 (`escritorio-trade-bot-fra`, também **Free**, trading desligado).
-Frankfurt **pode ou não** funcionar — o IP de lá também pode receber
-418, e a região também pode receber 451. É um teste, não uma garantia.
+O teste manual de Frankfurt (25/12/2026) **também retornou Binance
+HTTP 418**, com banimento até **2026-12-27T03:38:00Z**
+(00:38 de 27/12 no horário de São Paulo); o backoff funcionou e o
+workflow foi desativado de novo. Ou seja: os IPs compartilhados do
+Render nas duas regiões estavam banidos. O próximo teste é outro
+executor gratuito, o **Railway** (abaixo) — também sem garantia: o IP
+de lá pode receber 418/451 do mesmo jeito. Sem VPN/proxy.
 
 ### Backoff automático em HTTP 429/418
 
@@ -47,13 +57,14 @@ temporário do IP), o robô:
   `429 {"error": "binance_backoff", ...}` e o `/status` mostra
   `state: "backoff"`, sem chamar a Binance de novo;
 - guarda esse prazo **só na memória**: reinício ou novo deploy do
-  Render zera o backoff (por isso o workflow fica desativado até o
-  teste manual decidir a região).
+  executor zera o backoff (por isso o workflow fica desativado até o
+  teste manual decidir o executor).
 - `GET /health` responde só `{"status": "ok"}` e `GET /status` mostra
   apenas estado, horários e um resumo redigido do último scan — nunca
   saldo, secrets ou IDs de ordens.
-- No plano free o Render "dorme" após um tempo sem visitas; a chamada
-  do GitHub acorda o serviço (a primeira resposta pode demorar um pouco).
+- Nos planos free o serviço "dorme" após um tempo sem tráfego; a
+  chamada do GitHub acorda o serviço (a primeira resposta pode
+  demorar um pouco).
 
 > **Trading começa DESLIGADO.** Sem a variável `TRADING_ENABLED` igual a
 > exatamente `true`, o robô só analisa. Nenhuma ordem é enviada.
@@ -96,10 +107,12 @@ temporário do IP), o robô:
 
 ## Secrets necessários (nunca no código, nunca no chat)
 
-Os secrets ficam no **painel do Render** (variáveis de ambiente do
-serviço), nunca neste repositório público. No `render.yaml` eles estão
-marcados com `sync: false`, ou seja: o Render pede os valores na
-criação do Blueprint e eles não são gravados no GitHub.
+Os secrets ficam no **painel do executor** (variáveis de ambiente do
+serviço no Render ou no Railway), nunca neste repositório público.
+No `render.yaml` eles estão marcados com `sync: false`, ou seja: o
+Render pede os valores na criação do Blueprint e eles não são
+gravados no GitHub. No Railway eles são cadastrados na aba
+**Variables** do serviço, do mesmo jeito fora do código.
 
 | Variável | O que é |
 | --- | --- |
@@ -138,31 +151,111 @@ de Singapore não muda. Na sincronização, o Render pede as variáveis
 `sync: false` do serviço novo: preencher o `RUN_TOKEN` com o mesmo
 valor já usado e deixar os campos da Binance em branco.
 
-## Teste de Frankfurt e o despertador no GitHub
+## Deploy no Railway (próximo teste de executor)
 
-O workflow `.github/workflows/bot.yml` já acorda o Render a cada
+Singapore e Frankfurt no Render receberam HTTP 418, então o próximo
+teste é o **Railway**, a partir deste mesmo repositório, **sem mexer
+no Render**. O repositório já está preparado:
+
+- `Procfile` com `web: python server.py` (o Railpack do Railway
+  detecta comandos de Procfile);
+- `railpack.json` fixando o provider `python` e o start command
+  `python server.py`;
+- `server.py` já escuta em `0.0.0.0:$PORT`, como o Railway exige;
+- `requirements.txt` já lista a única dependência (`cryptography`).
+
+Não há `railway.toml`: o Railway depreciou esse arquivo para serviços
+novos. Healthcheck e domínio público são configurados no painel.
+
+### Passo a passo (pelo celular)
+
+1. Abrir [railway.com](https://railway.com) e entrar com **Login with
+   GitHub**, usando a mesma conta do repositório
+   (`guilhermegrsousa10-tech`, que entra pelo Google). Entrar com o
+   GitHub também é o que pode liberar o **Full Trial** (rede de saída
+   completa); conta não verificada cai no Limited Trial, com saída
+   restrita — se isso acontecer, parar e avisar antes de testar.
+2. **New Project → Deploy from GitHub repo** e escolher
+   `escritorio-trade-bot` (branch `main`). Se o Railway pedir
+   autorização no GitHub, autorizar só esse repositório. O primeiro
+   deploy pode começar sozinho; tudo bem, ele sobe com trading
+   desligado e sem token (o `/run` fica fechado até o passo 4).
+3. Abrir o serviço criado → **Settings** → região (**Region**):
+   escolher **Southeast Asia (Singapore)**. Se Singapore não estiver
+   disponível, **EU West (Amsterdam)**. A escolha de região vale
+   durante o Trial; no plano Free depois do Trial quem escolhe a
+   região é o Railway (ver custos abaixo).
+4. Na aba **Variables** do serviço, cadastrar:
+   - `RUN_TOKEN`: **o mesmo valor** já usado no Render e no secret do
+     GitHub. Nunca mandar no chat.
+   - `TRADING_ENABLED`: `false`.
+   - `BINANCE_API_KEY` e `BINANCE_PRIVATE_KEY`: **não cadastrar**
+     por enquanto (nem em branco) — o robô só analisa, sem operar.
+5. Em **Settings → Networking** (Public Networking), tocar em
+   **Generate Domain** para criar o endereço público
+   `*.up.railway.app` do serviço.
+6. Se o painel oferecer **Healthcheck Path** (em Settings, seção de
+   deploy), preencher `/health`. Se não aparecer, sem problema: o
+   teste manual do `/health` no passo seguinte cumpre o papel.
+7. Esperar o deploy ficar **Active**/sucesso e abrir no navegador:
+   `https://SEU-DOMINIO.up.railway.app/health` tem que responder
+   `{"status": "ok"}`; depois abrir `/status` (deve mostrar
+   `state: "idle"`, sem scan ainda).
+8. **Não religar o workflow do GitHub ainda.** O teste é um scan
+   manual único (ver seção seguinte), com o workflow desativado.
+
+### Custos e limites do Railway (conferir na hora)
+
+- Conta nova entra no **Trial**: crédito único de **US$ 5 por 30
+  dias**, **sem cartão**. Durante o Trial o serviço não dorme e dá
+  para escolher a região.
+- Acabando o Trial (30 dias ou crédito gasto), a conta cai no plano
+  **Free**, também sem cartão. Na documentação oficial consultada em
+  26/12/2026, o Free inclui **US$ 5 de uso por mês** (antes era
+  US$ 1/mês — o valor já mudou uma vez, então **conferir na página
+  de preços antes de contar com ele**). Se pedirem cartão em
+  qualquer etapa, parar: não é para cadastrar cartão.
+- No Free, o serviço **dorme** após 5–10 minutos sem tráfego de
+  saída e acorda na próxima chamada (a primeira resposta pode
+  demorar), e a região passa a ser escolhida pelo Railway. Dormindo
+  não gasta crédito; acordado, consome CPU/RAM/egress do crédito.
+- Acompanhar o consumo no painel (Usage/billing do workspace):
+  se o crédito acabar, o serviço para até o próximo ciclo — não
+  gera cobrança sem cartão/upgrade, mas o robô fica fora do ar.
+- Como no Render, o IP de saída é compartilhado e pode receber
+  HTTP 418/451 da Binance a qualquer momento. O backoff do robô
+  evita piorar o ban, mas não garante disponibilidade.
+
+## Teste do executor e o despertador no GitHub
+
+O workflow `.github/workflows/bot.yml` acorda o executor a cada
 5 minutos (token num secret do GitHub, nunca no arquivo), mas está
-**desativado** desde o HTTP 418 de Singapore. Ele continua desativado
-até o teste manual:
+**desativado** desde os HTTP 418 do Render. Ele continua desativado
+até o teste manual decidir o executor:
 
-1. Com o serviço de Frankfurt **Live**, disparar **um** scan manual
-   nele (uma chamada `POST /run` com o token, ou religar o workflow
-   apontando para a URL de Frankfurt e rodar uma vez).
-2. Conferir o `/status` de Frankfurt: se o scan terminar `ok`, a
-   região serve; se voltar `binance_http_418` ou `binance_http_451`,
-   Frankfurt também não serve e nada de ficar tentando em loop — o
-   backoff segura as chamadas seguintes.
-3. Só depois apontar a URL do workflow para o serviço que funcionou
-   (Singapore ou Frankfurt) e religar o agendamento de 5 em 5 minutos.
+1. Com o serviço do Railway no ar e `/health` respondendo, disparar
+   **um** scan manual nele: apontar temporariamente a URL do
+   workflow para o domínio do Railway, religar (**Enable workflow**)
+   e rodar **uma vez** (**Run workflow**). Depois do teste, se der
+   erro, desativar de novo.
+2. Conferir o `/status` do Railway: se o scan terminar `ok`, o
+   executor serve; se voltar `binance_http_418` ou
+   `binance_http_451`, o Railway também não serve por enquanto e
+   nada de ficar tentando em loop — o backoff segura as chamadas
+   seguintes e o workflow volta a ficar desativado.
+3. Só depois de um scan `ok` manter a URL do workflow apontando para
+   o serviço que funcionou (Railway, ou Render Singapore/Frankfurt
+   quando o ban expirar) e deixar o agendamento de 5 em 5 minutos
+   ligado.
 
-O trecho que acorda o Render no workflow é mais ou menos assim:
+O trecho que acorda o executor no workflow é mais ou menos assim:
 
 ```yaml
-- name: Acordar robô no Render
+- name: Acordar robô no executor
   env:
     RUN_TOKEN: ${{ secrets.RUN_TOKEN }}
   run: |
-    curl -sS -X POST "https://URL-DO-SERVICO.onrender.com/run" \
+    curl -sS -X POST "https://URL-DO-SERVICO/run" \
       -H "X-Run-Token: $RUN_TOKEN"
 ```
 
@@ -207,19 +300,22 @@ estratégia quebrada — passado não garante futuro.
 - Repositório público: **código e logs das execuções são públicos**.
   Por isso o robô nunca imprime saldo, margem, PnL detalhado, IDs de
   ordens, API key ou assinatura. Os secrets ficam só no painel do
-  Render (e o `RUN_TOKEN` também num secret do GitHub), fora do código.
+  executor (Render/Railway; e o `RUN_TOKEN` também num secret do
+  GitHub), fora do código.
 - **A Binance recusou o IP do GitHub Actions com HTTP 451** no teste
-  real (localização restrita) e **o IP compartilhado do Render em
-  Singapore com HTTP 418** (ban temporário por excesso de pedidos de
-  outros usuários do mesmo IP). Por isso existe o serviço de teste em
-  Frankfurt. Se ele também receber 418/451, o `/status` mostra
+  real (localização restrita) e **os IPs compartilhados do Render em
+  Singapore e Frankfurt com HTTP 418** (ban temporário por excesso de
+  pedidos de outros usuários do mesmo IP; Frankfurt banido até
+  2026-12-27T03:38:00Z). Por isso o próximo teste é o Railway. Se ele
+  também receber 418/451, o `/status` mostra
   `binance_http_418`/`binance_http_451` e será preciso outra
   região/servidor permitido — sem VPN/proxy para burlar a restrição.
   IP compartilhado de plano free pode voltar a ser banido a qualquer
   momento; o backoff evita piorar, mas não garante disponibilidade.
-- Plano free do Render: o serviço dorme sem tráfego e a primeira
-  chamada pode demorar (cold start). O estado do `/status` zera a cada
-  reinício/deploy.
+- Planos free (Render e Railway): o serviço dorme sem tráfego e a
+  primeira chamada pode demorar (cold start). O estado do `/status`
+  zera a cada reinício/deploy. No Railway, o crédito do Trial/Free é
+  limitado e o serviço para quando ele acaba.
 - Score é heurística explicável, não previsão. Indicadores atrasam.
 - Slippage real pode superar o estimado, principalmente em notícia.
 - Se a Binance mudar endpoints/permissões, o modo `check` deve ser rodado
