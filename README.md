@@ -14,10 +14,13 @@ GitHub. Sem VPN/proxy para burlar restrição, o desenho mudou:
   **dois** serviços iguais, só muda a região:
   - `escritorio-trade-bot` em **Singapore**;
   - `escritorio-trade-bot-fra` em **Frankfurt**.
-  Os dois receberam **Binance HTTP 418** (ver abaixo), então o próximo
-  teste de executor é o **Railway** (`Procfile` + `railpack.json`
-  neste repositório, passo a passo mais abaixo). O Render continua
-  configurado e não é removido por esse teste.
+  Os dois receberam **Binance HTTP 418** (ver abaixo). O **Railway**
+  foi pesquisado e **descartado**: a equipe do Railway confirma que
+  a Binance bloqueia os IPs deles. O próximo teste é a **Vercel
+  Hobby em Singapore (`sin1`)**, com **uma única requisição pública**
+  de teste antes de comprometer o robô (seção "Teste na Vercel"
+  abaixo). Render e Railway continuam configurados e não são
+  removidos por esse teste.
 - **GitHub Actions** só serve de despertador: a cada **5 minutos** ele
   chama `POST /run` no executor escolhido com um token secreto no
   header `X-Run-Token`. Quem fala com a Binance é o executor
@@ -40,8 +43,10 @@ HTTP 418**, com banimento até **2026-12-27T03:38:00Z**
 (00:38 de 27/12 no horário de São Paulo); o backoff funcionou e o
 workflow foi desativado de novo. Ou seja: os IPs compartilhados do
 Render nas duas regiões estavam banidos. O próximo teste é outro
-executor gratuito, o **Railway** (abaixo) — também sem garantia: o IP
-de lá pode receber 418/451 do mesmo jeito. Sem VPN/proxy.
+executor gratuito, a **Vercel Hobby em Singapore (`sin1`)** — também
+sem garantia: o IP de lá pode receber 418/451 do mesmo jeito.
+Sem VPN/proxy. (O Railway foi descartado: a equipe deles confirma
+que a Binance bloqueia os IPs do Railway.)
 
 ### Backoff automático em HTTP 429/418
 
@@ -151,11 +156,13 @@ de Singapore não muda. Na sincronização, o Render pede as variáveis
 `sync: false` do serviço novo: preencher o `RUN_TOKEN` com o mesmo
 valor já usado e deixar os campos da Binance em branco.
 
-## Deploy no Railway (próximo teste de executor)
+## Deploy no Railway (descartado — mantido só como registro)
 
-Singapore e Frankfurt no Render receberam HTTP 418, então o próximo
-teste é o **Railway**, a partir deste mesmo repositório, **sem mexer
-no Render**. O repositório já está preparado:
+Singapore e Frankfurt no Render receberam HTTP 418. O Railway foi
+preparado, mas a pesquisa concluiu que a Binance bloqueia os IPs
+deles (confirmação da equipe do Railway), então **não usar**: o
+teste atual é a Vercel `sin1` (seção abaixo). Esta seção fica só
+como registro do que foi preparado. O repositório já está preparado:
 
 - `Procfile` com `web: python server.py` (o Railpack do Railway
   detecta comandos de Procfile);
@@ -225,6 +232,94 @@ novos. Healthcheck e domínio público são configurados no painel.
 - Como no Render, o IP de saída é compartilhado e pode receber
   HTTP 418/451 da Binance a qualquer momento. O backoff do robô
   evita piorar o ban, mas não garante disponibilidade.
+
+## Teste na Vercel Hobby — Singapore (`sin1`)
+
+Pesquisa de 25/12/2026: o Railway é bloqueado pela Binance
+(confirmação da equipe deles), então a melhor aposta gratuita sem
+cartão passou a ser a **Vercel Hobby** com a função em **Singapore
+(`sin1`)**. Sem garantia: o IP de saída também é compartilhado e
+pode estar banido — por isso o teste é **uma única requisição
+pública** (`GET /fapi/v1/time`, sem chave, sem ordem, sem retry)
+antes de qualquer compromisso.
+
+O repositório já está preparado, sem mexer em Render/Railway:
+
+- `api/binance_test.py` — Vercel Function em `POST /api/binance_test`.
+  Exige o header `X-Run-Token` igual à variável `RUN_TOKEN`
+  (401 sem token certo, 503 sem a variável). Faz **exatamente uma**
+  chamada à Binance e responde JSON redigido
+  (`ok`, `status_http`, `server_time` se 200, `outcome`) — nunca IP,
+  headers ou token. É POST de propósito, para crawler não disparar.
+- `api/health.py` — `GET /api/health` responde `{"status": "ok"}`,
+  sem chamar a Binance.
+- `vercel.json` — `regions: ["sin1"]` (o Hobby permite escolher
+  **uma** região; o padrão seria `iad1`, nos EUA — **nunca usar
+  `iad1`** aqui), preset **Other** (`framework: null`, para os
+  arquivos de `api/` virarem funções) e `maxDuration` de 15s.
+
+### Passo a passo (pelo celular)
+
+1. Abrir [vercel.com](https://vercel.com) → **Sign Up** → **Continue
+   with GitHub**, usando a mesma conta do repositório
+   (`guilhermegrsousa10-tech`, que entra pelo Google). Escolher o
+   plano **Hobby** (grátis, **sem cartão**). Se pedirem cartão ou
+   plano pago, parar e avisar — não cadastrar.
+2. **Add New… → Project** e importar o repositório
+   `escritorio-trade-bot`. Se a Vercel pedir autorização no GitHub,
+   autorizar só esse repositório.
+3. Na tela de configuração do projeto: **Framework Preset: Other**
+   (se aparecer outra coisa, trocar para Other), **Root Directory**
+   na raiz (`./`), sem Build Command.
+4. Em **Environment Variables**, cadastrar:
+   - `RUN_TOKEN`: **o mesmo valor** já usado no Render e no secret
+     do GitHub. Nunca mandar no chat.
+   - `TRADING_ENABLED`: `false`.
+   - `BINANCE_API_KEY` e `BINANCE_PRIVATE_KEY`: **não cadastrar**
+     por enquanto — este teste é só leitura pública, sem operar.
+5. Tocar em **Deploy** e esperar terminar.
+6. Conferir a região: **Settings → Functions → Function Region**
+   tem que estar **Singapore (`sin1`)** — o `vercel.json` já força
+   isso. Se estiver `iad1` (Washington/EUA) ou qualquer outra,
+   **não testar**: avisar antes, porque região errada invalida o
+   teste (e EUA é região restrita para a Binance).
+7. Abrir no navegador `https://SEU-PROJETO.vercel.app/api/health`:
+   tem que responder `{"status": "ok"}`.
+8. **Não religar o cron/workflow ainda.** O teste é **um** disparo
+   manual único do GitHub (Run workflow, uma vez) chamando
+   `POST /api/binance_test` com o token — e só depois de conferir
+   domínio + região `sin1` no print.
+
+### Como ler o resultado do teste único
+
+- **`status_http: 200` / `outcome: "ok"`** — a Binance aceitou o IP
+  da Vercel em Singapore neste momento. É o sinal para seguir com
+  esse executor (ainda assim, IP compartilhado pode ser banido
+  depois; o backoff continua valendo).
+- **`451`** — localização restrita: a função não rodou em região
+  permitida (conferir se não caiu em `iad1`). Não insistir.
+- **`418`** — IP compartilhado temporariamente banido por excesso
+  de pedidos de outros usuários. Não repetir o teste em loop;
+  esperar ou trocar de executor.
+- **`403`** — bloqueio genérico (pode ser proteção da Binance ou da
+  própria Vercel). Não insistir; registrar e reavaliar.
+
+### Limites honestos da Vercel Hobby
+
+- O plano Hobby é **grátis e sem cartão**, mas é para uso
+  **pessoal/não comercial** pelos termos da Vercel; se um dia virar
+  uso comercial, o plano certo passa a ser o Pro (pago).
+- Funções são **stateless**: cada chamada acorda, roda e morre. Não
+  há processo sempre ligado nem memória entre chamadas (backoff,
+  por exemplo, não sobrevive entre invocações) — o desenho continua
+  sendo o GitHub acordando o executor de tempos em tempos.
+- Há limites mensais de invocações/CPU do plano Hobby e a duração
+  máxima por chamada; para um scan a cada 5 minutos isso tende a
+  caber, mas conferir o consumo no painel.
+- Elegibilidade da conta Binance continua sendo pré-requisito:
+  a Binance não oferece Futuros a residentes no Brasil e suspendeu
+  Futuros na UE/Portugal em 2026. Confirmar a residência real/KYC
+  antes de qualquer ordem — sem VPN/proxy nem país falso.
 
 ## Teste do executor e o despertador no GitHub
 
@@ -306,7 +401,9 @@ estratégia quebrada — passado não garante futuro.
   real (localização restrita) e **os IPs compartilhados do Render em
   Singapore e Frankfurt com HTTP 418** (ban temporário por excesso de
   pedidos de outros usuários do mesmo IP; Frankfurt banido até
-  2026-12-27T03:38:00Z). Por isso o próximo teste é o Railway. Se ele
+  2026-12-27T03:38:00Z). O Railway foi descartado (a Binance bloqueia
+os IPs deles, segundo a própria equipe), então o próximo teste é a
+Vercel Hobby em `sin1`, com uma única requisição pública. Se ela
   também receber 418/451, o `/status` mostra
   `binance_http_418`/`binance_http_451` e será preciso outra
   região/servidor permitido — sem VPN/proxy para burlar a restrição.
