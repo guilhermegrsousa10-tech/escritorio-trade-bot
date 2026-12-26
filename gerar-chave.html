@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Gerar chave do robô (Ed25519)</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; background: #10131a; color: #eef1f6; line-height: 1.5; }
+  main { max-width: 560px; margin: 0 auto; }
+  h1 { font-size: 1.35rem; margin: 8px 0 4px; }
+  h2 { font-size: 1.05rem; margin: 22px 0 6px; }
+  p, li { font-size: 0.98rem; }
+  .alerta { background: #3a2b12; border: 1px solid #b98a2f; border-radius: 10px; padding: 12px 14px; margin: 14px 0; }
+  .ok { background: #12301f; border: 1px solid #2f8a57; border-radius: 10px; padding: 12px 14px; margin: 14px 0; }
+  .erro { background: #3a1616; border: 1px solid #b03a3a; border-radius: 10px; padding: 12px 14px; margin: 14px 0; display: none; }
+  button { display: block; width: 100%; padding: 14px; margin: 10px 0; font-size: 1.05rem; font-weight: 600;
+           border: 0; border-radius: 10px; background: #2f6fed; color: #fff; cursor: pointer; }
+  button.copiar { background: #232a38; color: #eef1f6; border: 1px solid #3c465c; padding: 12px; font-size: 1rem; }
+  button:disabled { opacity: 0.45; }
+  textarea { width: 100%; min-height: 110px; padding: 10px; border-radius: 10px; border: 1px solid #3c465c;
+             background: #171c26; color: #cfe3ff; font-family: ui-monospace, monospace; font-size: 0.78rem; word-break: break-all; }
+  code { background: #232a38; padding: 1px 6px; border-radius: 6px; font-size: 0.9em; }
+  pre { background: #171c26; border: 1px solid #3c465c; border-radius: 10px; padding: 12px; overflow-x: auto; font-size: 0.85rem; }
+  .copiado { color: #6fe3a5; font-weight: 600; min-height: 1.4em; margin: 2px 0 8px; }
+  ol { padding-left: 22px; }
+  .pequeno { color: #aab4c6; font-size: 0.88rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>🔑 Gerar a chave do robô</h1>
+  <p>Esta página cria o par de chaves <strong>Ed25519</strong> aqui mesmo, dentro do teu celular.
+     Ela <strong>não envia nada para a internet</strong> e não salva nada no aparelho.
+     Quando fechares a página, as chaves somem daqui.</p>
+
+  <div class="alerta">
+    <strong>Regra de ouro:</strong><br>
+    • A chave <strong>PÚBLICA</strong> vai na Binance. Ela pode ser mostrada.<br>
+    • A chave <strong>PRIVADA</strong> vai <strong>só</strong> nas Environment Variables da Vercel.<br>
+    • <strong>Nunca</strong> manda a chave privada no chat, no WhatsApp nem em print. Quem tem ela, opera na tua conta.
+  </div>
+
+  <h2>Passo a passo</h2>
+  <ol>
+    <li>Toca em <strong>Gerar minhas chaves</strong> aqui embaixo. Gera <strong>uma vez só</strong> — as duas chaves são um par, têm que ser do mesmo clique.</li>
+    <li>Copia a chave <strong>PÚBLICA</strong> e, no aplicativo da Binance, cria a API:
+      <strong>Mais → Gerenciamento de API → Criar API</strong>, escolhe a opção
+      <strong>autogerada (Ed25519)</strong> e cola a chave pública.
+      Nas permissões, deixa ligado só <strong>Leitura</strong> e <strong>Futuros</strong>.
+      <strong>Saque</strong> e <strong>Transferência</strong> ficam <strong>desligados</strong>.</li>
+    <li>A Binance vai mostrar um <strong>API Key ID</strong>. Copia ele e cola na Vercel em
+      <strong>Settings → Environment Variables</strong>, com o nome <code>BINANCE_API_KEY</code>.</li>
+    <li>Volta aqui, copia a chave <strong>PRIVADA</strong> inteira (incluindo as linhas
+      <code>BEGIN PRIVATE KEY</code> e <code>END PRIVATE KEY</code>) e cola na Vercel em
+      <strong>Settings → Environment Variables</strong>, com o nome <code>BINANCE_PRIVATE_KEY</code>.</li>
+    <li>Salva na Vercel, <strong>fecha esta página</strong> e avisa no chat que terminou — sem mandar nenhuma chave.</li>
+  </ol>
+  <p class="pequeno">Se fechares esta página antes de salvar a chave privada na Vercel, ela se perde.
+     Nesse caso, gera um par novo e cria uma API nova na Binance com a pública nova.</p>
+
+  <button id="gerar" type="button">Gerar minhas chaves</button>
+
+  <div id="erro" class="erro"></div>
+
+  <div id="resultado" style="display:none">
+    <h2>1️⃣ Chave PÚBLICA — vai na Binance</h2>
+    <textarea id="publica" readonly></textarea>
+    <button class="copiar" id="copiar-publica" type="button">Copiar chave pública</button>
+    <p class="copiado" id="msg-publica"></p>
+
+    <h2>2️⃣ Chave PRIVADA — vai só na Vercel</h2>
+    <textarea id="privada" readonly></textarea>
+    <button class="copiar" id="copiar-privada" type="button">Copiar chave privada</button>
+    <p class="copiado" id="msg-privada"></p>
+
+    <div class="ok">Depois de colar as duas nos lugares certos e salvar na Vercel, fecha esta página. ✅</div>
+  </div>
+
+  <div id="alternativa" style="display:none">
+    <h2>Alternativa: gerar no Termux</h2>
+    <p>Se este navegador não gerar a chave, instala o aplicativo <strong>Termux</strong> e roda:</p>
+    <pre>pkg install openssl
+openssl genpkey -algorithm ED25519 -out private.pem
+openssl pkey -in private.pem -pubout -out public.pem
+cat public.pem
+cat private.pem</pre>
+    <p>O conteúdo de <code>public.pem</code> é a chave pública (vai na Binance) e o de
+       <code>private.pem</code> é a privada (vai só na Vercel). Mesma regra: nunca manda a privada no chat nem em print.</p>
+  </div>
+</main>
+
+<script>
+"use strict";
+
+function paraPem(rotulo, buffer) {
+  var bytes = new Uint8Array(buffer);
+  var binario = "";
+  for (var i = 0; i < bytes.length; i++) {
+    binario += String.fromCharCode(bytes[i]);
+  }
+  var base64 = btoa(binario);
+  var linhas = base64.match(/.{1,64}/g).join("\n");
+  return "-----BEGIN " + rotulo + "-----\n" + linhas + "\n-----END " + rotulo + "-----";
+}
+
+function mostrarErro(mensagem) {
+  var caixa = document.getElementById("erro");
+  caixa.textContent = mensagem;
+  caixa.style.display = "block";
+  document.getElementById("alternativa").style.display = "block";
+}
+
+async function gerar() {
+  var botao = document.getElementById("gerar");
+  botao.disabled = true;
+  try {
+    if (!window.crypto || !crypto.subtle || !crypto.subtle.generateKey) {
+      throw new Error("sem-webcrypto");
+    }
+    var par = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+    var publicaDer = await crypto.subtle.exportKey("spki", par.publicKey);
+    var privadaDer = await crypto.subtle.exportKey("pkcs8", par.privateKey);
+    document.getElementById("publica").value = paraPem("PUBLIC KEY", publicaDer);
+    document.getElementById("privada").value = paraPem("PRIVATE KEY", privadaDer);
+    document.getElementById("resultado").style.display = "block";
+    document.getElementById("erro").style.display = "none";
+    botao.textContent = "Chaves geradas ✅ (não gera de novo)";
+  } catch (e) {
+    botao.disabled = false;
+    mostrarErro("Este navegador não conseguiu gerar a chave Ed25519. " +
+      "Tenta abrir esta página no Chrome atualizado. Se continuar falhando, usa a alternativa do Termux aqui embaixo.");
+  }
+}
+
+async function copiar(idCampo, idMsg) {
+  var campo = document.getElementById(idCampo);
+  var msg = document.getElementById(idMsg);
+  try {
+    await navigator.clipboard.writeText(campo.value);
+    msg.textContent = "Copiado! ✅ Agora cola no lugar certo.";
+  } catch (e) {
+    campo.focus();
+    campo.select();
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e2) { ok = false; }
+    msg.textContent = ok
+      ? "Copiado! ✅ Agora cola no lugar certo."
+      : "Não consegui copiar sozinho: toca no texto, seleciona tudo e copia na mão.";
+  }
+}
+
+document.getElementById("gerar").addEventListener("click", gerar);
+document.getElementById("copiar-publica").addEventListener("click", function () { copiar("publica", "msg-publica"); });
+document.getElementById("copiar-privada").addEventListener("click", function () { copiar("privada", "msg-privada"); });
+</script>
+</body>
+</html>
