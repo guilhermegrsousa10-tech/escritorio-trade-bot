@@ -193,3 +193,27 @@ if __name__ == "__main__":
     unittest.main()
 
 
+
+
+class RiskCapMinNotionalTests(unittest.TestCase):
+    def test_contrato_5usdt_stop_09pct_cabe_em_005(self):
+        # ATR 0,72 -> stop 1,25x = 0,90 (0,9% de 100). Notional mínimo
+        # 5 USDT: risco = 5 x (0,9% stop + 0,1% taxas) = 0,05 exato.
+        _status, payload = _endpoint(
+            [_opp(score=85.0, atr_value=Decimal("0.72"),
+                  atr_pct_1h=0.0072)],
+            rules={"SOLUSDT": _rules("SOLUSDT", min_notional="5")})
+        sig = payload["signal"]
+        self.assertIsNotNone(sig, payload["reason"])
+        self.assertLessEqual(sig["estimated_risk_usdt"], 0.05)
+        self.assertEqual(sig["notional_usdt"], 5)
+
+    def test_stop_maior_com_minimo_estoura_risco_signal_null(self):
+        # ATR 1,0 -> stop 1,25%: 5 x (1,25%+0,1%) = 0,0675 > 0,05.
+        _status, payload = _endpoint(
+            [_opp(score=85.0, atr_value=Decimal("1"),
+                  atr_pct_1h=0.01)],
+            rules={"SOLUSDT": _rules("SOLUSDT", min_notional="5")})
+        self.assertIsNone(payload["signal"])
+        self.assertIn("dimensionamento", payload["reason"])
+        self.assertIn("acima do teto", payload["reason"])

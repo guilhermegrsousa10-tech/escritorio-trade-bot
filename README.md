@@ -504,9 +504,12 @@ sem secret e sem nenhuma chamada assinada.
   `minNotional`/`stepSize`/`tickSize`, motivos e avisos. Risco de
   **1% da banca por sinal (0,05 USDT**, incluindo estimativa de
   taxas) e alvo a **5R (RR 1:5)**; o JSON traz `risk_pct: 1` e
-  `rr: 5`. O teto de 0,05 nunca é furado: se o notional mínimo
-  impedir risco tão baixo (caso típico de BTC/ETH), o sinal vem
-  `null` com o motivo.
+  `rr: 5`. O teto de 0,05 nunca é furado: só emite se o notional
+  mínimo do contrato permitir risco total (stop + taxas estimadas
+  de 0,10% ida/volta) ≤ 0,05 — ex.: contrato comum de 5 USDT com
+  stop de até ~0,9% cabe; stop maior estoura e o sinal vem `null`
+  com o motivo, sem aumentar o risco escondido. BTC (notional
+  mínimo 50) e ETH (20) ficam fora na prática por isso.
   `signal_id` determinístico (símbolo+lado+janela de 15 min) evita
   mandar o mesmo sinal duas vezes no chat.
 - Sem oportunidade que passe em tudo: `signal: null`, resumo do

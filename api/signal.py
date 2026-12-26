@@ -73,6 +73,13 @@ BANKROLL = bot.TEST_BANKROLL     # 5 USDT
 RISK_PCT = 1                     # 1% da banca por sinal
 RISK_CAP = Decimal("0.05")       # 1% de 5 USDT, teto que não se fura
 TAKE_PROFIT_R = Decimal("5")     # RR 1:5
+# Taxas estimadas ida+volta (taker 0,05% x2). O risco total
+# (stop + taxas) nunca passa de 0,05: contrato comum com notional
+# mínimo de 5 USDT e stop de até ~0,9% cabe (5 x (0,9%+0,1%) = 0,05);
+# stop maior que isso com notional mínimo estoura o teto e o sinal
+# vem null, sem aumentar o risco escondido. BTC (mín. 50) e ETH
+# (mín. 20) ficam fora na prática por esse motivo.
+FEE_RATE_ROUND_TRIP = Decimal("0.0010")
 
 # Rejeições duras (sinal manual não sai com nenhuma destas).
 MAX_STRETCHED_ATR = 3.0
@@ -203,7 +210,8 @@ def build_signal_payload(
                             opp.price * Decimal("0.0035"))
         sized, reasons = bot.size_order(
             rules, opp.side, opp.price, stop_distance, BANKROLL,
-            risk_cap_override=RISK_CAP, take_profit_r=TAKE_PROFIT_R)
+            risk_cap_override=RISK_CAP, take_profit_r=TAKE_PROFIT_R,
+            cost_rate=FEE_RATE_ROUND_TRIP)
         if sized is None:
             sizing_reasons.append(
                 f"{opp.symbol}: dimensionamento recusou — {'; '.join(reasons)}")
