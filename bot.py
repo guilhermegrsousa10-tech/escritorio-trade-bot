@@ -258,6 +258,8 @@ def size_order(
     risk_cap_override: Optional[Decimal] = None,
     take_profit_r: Decimal = TAKE_PROFIT_R,
     cost_rate: Decimal = ROUND_TRIP_COST_RATE,
+    max_notional_override: Optional[Decimal] = None,
+    margin_cap_override: Optional[Decimal] = None,
 ) -> tuple[Optional[SizedOrder], list[str]]:
     """Dimensiona pela perda máxima, respeitando filtros e margem isolada."""
     reasons: list[str] = []
@@ -274,7 +276,10 @@ def size_order(
     # Perda no stop + custo estimado de ida/volta precisa caber no teto.
     desired_notional = risk_cap / (stop_pct + cost_rate)
     if rules.symbol not in {"BTCUSDT", "ETHUSDT"}:
-        desired_notional = min(desired_notional, COMMON_MAX_NOTIONAL)
+        common_cap = (max_notional_override
+                      if max_notional_override is not None
+                      else COMMON_MAX_NOTIONAL)
+        desired_notional = min(desired_notional, common_cap)
     target_notional = max(desired_notional, rules.min_notional)
     quantity = floor_to_step(target_notional / entry_price, rules.step_size)
     if quantity < rules.min_qty:
@@ -294,7 +299,9 @@ def size_order(
             f"risco mínimo estimado {estimated_risk:.3f} USDT acima do teto "
             f"{fmt_decimal(risk_cap)} USDT"
         ]
-    margin_cap = min(MAX_MARGIN_USDT, available_balance * MAX_MARGIN_FRACTION)
+    margin_cap = (margin_cap_override if margin_cap_override is not None
+                  else min(MAX_MARGIN_USDT,
+                           available_balance * MAX_MARGIN_FRACTION))
     if margin_cap <= 0:
         return None, ["margem permitida zerada"]
     leverage_needed = int((notional / margin_cap).to_integral_value(rounding=ROUND_CEILING))

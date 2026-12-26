@@ -30,8 +30,10 @@ executa é humano, com atraso):
   (> 78 comprando / < 22 vendendo), funding extremo
   (|funding| > 0,10%), volatilidade anormal no 1h (ATR > 4,5%) ou
   timeframes em conflito.
-- Dimensionamento com banca de 5 USDT e risco de 1% por sinal
-  (0,05 USDT, incluindo estimativa de taxas/slippage), margem
+- Dimensionamento com banca informada em ?bankroll=NUMERO (padrão
+  5 USDT; Guilherme atualiza todo dia) e risco de 1% por sinal
+  (ex.: banca 5,21 => risco 0,0521 USDT, incluindo estimativa de
+  taxas/slippage), margem
   isolada, alavancagem <= 5x comum, ETH <= 10x, BTC <= 20x só para
   atingir o notional mínimo, 1 posição por vez. O teto de 0,05
   NUNCA é furado: se o notional mínimo do símbolo impedir risco tão
@@ -54,6 +56,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler
+from urllib.parse import parse_qs, urlparse
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -69,16 +72,19 @@ CLIENT_TIMEOUT_SECONDS = 5
 CACHE_TTL_SECONDS = 240          # 4 minutos por instância
 SIGNAL_SCORE_MIN = 75.0          # comum; BTC/ETH usam 82 (bot.MAJOR_SCORE_MIN)
 ENTRY_VALID_MINUTES = 10
-BANKROLL = bot.TEST_BANKROLL     # 5 USDT
+BANKROLL = bot.TEST_BANKROLL     # padrão 5 USDT sem ?bankroll=
+BANKROLL_MIN = Decimal("1")
+BANKROLL_MAX = Decimal("100000")
 RISK_PCT = 1                     # 1% da banca por sinal
-RISK_CAP = Decimal("0.05")       # 1% de 5 USDT, teto que não se fura
 TAKE_PROFIT_R = Decimal("5")     # RR 1:5
 # Taxas estimadas ida+volta (taker 0,05% x2). O risco total
-# (stop + taxas) nunca passa de 0,05: contrato comum com notional
-# mínimo de 5 USDT e stop de até ~0,9% cabe (5 x (0,9%+0,1%) = 0,05);
-# stop maior que isso com notional mínimo estoura o teto e o sinal
-# vem null, sem aumentar o risco escondido. BTC (mín. 50) e ETH
-# (mín. 20) ficam fora na prática por esse motivo.
+# (stop + taxas) nunca passa de 1% da banca informada: com banca
+# de 5 USDT, contrato comum com notional mínimo de 5 USDT e stop
+# de até ~0,9% cabe (5 x (0,9%+0,1%) = 0,05); stop maior estoura
+# o teto e o sinal vem null, sem aumentar o risco escondido.
+# Banca maior eleva o teto proporcionalmente (e pode viabilizar
+# BTC/ETH); margem máxima = 50% da banca e notional comum máximo
+# = 2x a banca (mínimo de 10, como no preset de 5 USDT).
 FEE_RATE_ROUND_TRIP = Decimal("0.0010")
 
 # Rejeições duras (sinal manual não sai com nenhuma destas).
@@ -89,7 +95,7 @@ MAX_ABS_FUNDING = 0.0010         # 0,10%
 MAX_ATR_PCT_1H = 0.045           # volatilidade anormal (mesmo corte do bot)
 
 _cache_lock = threading.Lock()
-_cache: dict[str, Any] = {"stored_at": None, "payload": None}
+_cache: dict[str, Any] = {"entries": {}}
 
 
 def _default_scan() -> tuple[list[Any], list[str], dict[str, Any], dict[str, Any]]:
@@ -108,6 +114,25 @@ def score_min_signal(symbol: str) -> float:
     if symbol in {"BTCUSDT", "ETHUSDT"}:
         return bot.MAJOR_SCORE_MIN
     return SIGNAL_SCORE_MIN
+
+
+def parse_bankroll(raw: Optional[str]) -> Decimal:
+    """?bankroll=5.21 (aceita vírgula). Ausente => padrão 5 USDT.
+
+    Inválido/fora de 1..100000 levanta ValueError (handler devolve
+    400 sem chamar a Binance).
+    """
+    if raw is None or raw == "":
+        return BANKROLL
+    text = raw.strip().replace(",", ".")
+    try:
+        value = Decimal(text)
+    except Exception as exc:
+        raise ValueError(f"bankroll inválido: {raw!r}") from exc
+    if not value.is_finite() or value < BANKROLL_MIN or value > BANKROLL_MAX:
+        raise ValueError(
+            f"bankroll fora do intervalo {BANKROLL_MIN}..{BANKROLL_MAX}: {raw!r}")
+    return value
 
 
 def _stretched_atr(opp: Any) -> float:
@@ -174,9 +199,11 @@ def build_signal_payload(
     now_epoch: float,
     duration: float,
     counts: Optional[dict[str, Any]] = None,
+    bankroll: Decimal = BANKROLL,
 ) -> dict[str, Any]:
     """Decide o sinal a partir do scan. Função pura p/ teste com mock."""
     generated = datetime.fromtimestamp(now_epoch, tz=timezone.utc)
+    risk_cap = bankroll * Decimal(RISK_PCT) / Decimal(100)
     base: dict[str, Any] = {
         "ok": True,
         "outcome": "ok",
@@ -185,6 +212,9 @@ def build_signal_payload(
         "generated_at": generated.isoformat(timespec="seconds"),
         "duration_seconds": round(duration, 2),
         "candidates_analyzed": len(opportunities),
+        "bankroll_usdt": float(bankroll),
+        "risk_usdt": float(risk_cap),
+        "risk_pct": RISK_PCT,
         "counts": counts or {},
         "notes": notes[:4],
         "signal": None,
@@ -209,9 +239,11 @@ def build_signal_payload(
         stop_distance = max(opp.atr_value * Decimal("1.25"),
                             opp.price * Decimal("0.0035"))
         sized, reasons = bot.size_order(
-            rules, opp.side, opp.price, stop_distance, BANKROLL,
-            risk_cap_override=RISK_CAP, take_profit_r=TAKE_PROFIT_R,
-            cost_rate=FEE_RATE_ROUND_TRIP)
+            rules, opp.side, opp.price, stop_distance, bankroll,
+            risk_cap_override=risk_cap, take_profit_r=TAKE_PROFIT_R,
+            cost_rate=FEE_RATE_ROUND_TRIP,
+            max_notional_override=max(Decimal("10"), bankroll * 2),
+            margin_cap_override=bankroll * Decimal("0.50"))
         if sized is None:
             sizing_reasons.append(
                 f"{opp.symbol}: dimensionamento recusou — {'; '.join(reasons)}")
@@ -252,15 +284,16 @@ def build_signal_payload(
             "notional_usdt": round(float(sized.notional), 4),
             "quantity": bot.fmt_decimal(sized.quantity),
             "estimated_risk_usdt": round(float(sized.estimated_risk), 4),
-            "risk_cap_usdt": float(RISK_CAP),
-            "bankroll_usdt": float(BANKROLL),
+            "risk_cap_usdt": float(risk_cap),
+            "risk_usdt": float(risk_cap),
+            "bankroll_usdt": float(bankroll),
             "funding_rate_pct": round(float(opp.funding_rate or 0.0) * 100, 4),
             "reasons": list(opp.reasons)[:4],
             "warnings": [
                 "Execução manual: confira o preço no app antes de entrar; "
                 f"se passar de {ENTRY_VALID_MINUTES} min ou o preço andar "
                 "muito, não entre e peça um sinal novo.",
-                "Margem isolada e 1 posição por vez; coloque stop loss e "
+                "Margem isolada, máximo 3 posições simultâneas; coloque stop loss e "
                 "take profit logo depois de abrir.",
                 "Risco estimado inclui taxas/slippage aproximados; "
                 "slippage real pode ser maior. Sem promessa de lucro.",
@@ -291,7 +324,8 @@ def build_signal_payload(
     return base
 
 
-def _error_payload(exc: Exception, duration: float) -> dict[str, Any]:
+def _error_payload(exc: Exception, duration: float,
+                   bankroll: Decimal = BANKROLL) -> dict[str, Any]:
     if isinstance(exc, bot.BinanceError) and exc.status in (418, 429, 451):
         payload: dict[str, Any] = {
             "ok": False,
@@ -299,6 +333,8 @@ def _error_payload(exc: Exception, duration: float) -> dict[str, Any]:
             "status_http": exc.status,
             "trading_enabled": False,
             "manual_execution": True,
+            "bankroll_usdt": float(bankroll),
+            "risk_usdt": float(bankroll) * RISK_PCT / 100,
             "signal": None,
             "duration_seconds": round(duration, 2),
             "reason": ("IP temporariamente banido/limitado pela Binance; "
@@ -326,16 +362,20 @@ def run_signal_endpoint(
     clock: Callable[[], float] = time.monotonic,
     wall_clock: Callable[[], float] = time.time,
     cache: Optional[dict[str, Any]] = None,
+    bankroll: Decimal = BANKROLL,
 ) -> tuple[int, dict[str, Any]]:
-    """GET público com cache de 4 min/instância (inclusive p/ erro)."""
+    """GET público com cache de 4 min/instância e por banca."""
     store = _cache if cache is None else cache
+    entries = store.setdefault("entries", {})
+    cache_key = str(bankroll.normalize())
     with _cache_lock:
         now = clock()
-        stored_at = store.get("stored_at")
-        if stored_at is not None and store.get("payload") is not None:
+        entry = entries.get(cache_key) or {}
+        stored_at = entry.get("stored_at")
+        if stored_at is not None and entry.get("payload") is not None:
             age = now - stored_at
             if age < CACHE_TTL_SECONDS:
-                payload = copy.deepcopy(store["payload"])
+                payload = copy.deepcopy(entry["payload"])
                 payload["cached"] = True
                 payload["cache_age_seconds"] = round(age, 1)
                 return 200, payload
@@ -347,13 +387,13 @@ def run_signal_endpoint(
             payload = build_signal_payload(
                 opportunities, notes, rules,
                 now_epoch=wall_clock(), duration=clock() - started,
-                counts=counts)
+                counts=counts, bankroll=bankroll)
         except Exception as exc:  # BinanceError ou rede: sem retry, sem detalhe
-            payload = _error_payload(exc, clock() - started)
+            payload = _error_payload(exc, clock() - started, bankroll)
         payload["cached"] = False
         payload["cache_age_seconds"] = 0.0
-        store["stored_at"] = clock()
-        store["payload"] = copy.deepcopy(payload)
+        entries[cache_key] = {"stored_at": clock(),
+                              "payload": copy.deepcopy(payload)}
         return 200, payload
 
 
@@ -372,7 +412,19 @@ class handler(BaseHTTPRequestHandler):  # noqa: N801 (nome exigido pela Vercel)
         self.wfile.write(body)
 
     def do_GET(self) -> None:  # noqa: N802
-        _status, payload = run_signal_endpoint()
+        query = parse_qs(urlparse(self.path).query)
+        raw = (query.get("bankroll") or [None])[0]
+        try:
+            bankroll = parse_bankroll(raw)
+        except ValueError:
+            self._send_json(400, {
+                "ok": False, "outcome": "invalid_bankroll",
+                "trading_enabled": False, "manual_execution": True,
+                "signal": None,
+                "reason": "bankroll deve ser número entre 1 e 100000 "
+                          "(ex.: ?bankroll=5.21)."})
+            return
+        _status, payload = run_signal_endpoint(bankroll=bankroll)
         self._send_json(200, payload)
 
     def do_POST(self) -> None:  # noqa: N802

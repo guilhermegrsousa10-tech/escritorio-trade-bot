@@ -217,3 +217,62 @@ class RiskCapMinNotionalTests(unittest.TestCase):
         self.assertIsNone(payload["signal"])
         self.assertIn("dimensionamento", payload["reason"])
         self.assertIn("acima do teto", payload["reason"])
+
+
+class BankrollTests(unittest.TestCase):
+    def test_parse_bankroll_padrao_e_valores(self):
+        self.assertEqual(signal.parse_bankroll(None), Decimal("5"))
+        self.assertEqual(signal.parse_bankroll(""), Decimal("5"))
+        self.assertEqual(signal.parse_bankroll("5.21"), Decimal("5.21"))
+        self.assertEqual(signal.parse_bankroll("5,21"), Decimal("5.21"))
+        self.assertEqual(signal.parse_bankroll("100000"), Decimal("100000"))
+
+    def test_parse_bankroll_invalida(self):
+        for raw in ("abc", "0", "0.99", "-5", "100001", "nan", "inf"):
+            with self.subTest(raw=raw):
+                with self.assertRaises(ValueError):
+                    signal.parse_bankroll(raw)
+
+    def test_padrao_5_sem_parametro(self):
+        _s, payload = _endpoint([_opp()])
+        self.assertEqual(payload["bankroll_usdt"], 5.0)
+        self.assertEqual(payload["risk_usdt"], 0.05)
+        self.assertEqual(payload["signal"]["bankroll_usdt"], 5.0)
+        self.assertEqual(payload["signal"]["risk_usdt"], 0.05)
+
+    def test_banca_maior_permite_risco_maior(self):
+        # Stop 1,25% (ATR 1,0): com banca 5 o mínimo 5 USDT estoura
+        # 0,05 (null); com banca 20, risco 1% = 0,20 e o sinal sai
+        # com risco estimado acima de 0,05, sem passar de 0,20.
+        opp = _opp(score=85.0, atr_value=Decimal("1"), atr_pct_1h=0.01)
+        _s, small = signal.run_signal_endpoint(
+            scan_fn=lambda: ([opp], ["nota"], {"SOLUSDT": _rules()}),
+            clock=lambda: 1000.0, wall_clock=lambda: NOW, cache={},
+            bankroll=Decimal("5"))
+        self.assertIsNone(small["signal"])
+        _s, big = signal.run_signal_endpoint(
+            scan_fn=lambda: ([opp], ["nota"], {"SOLUSDT": _rules()}),
+            clock=lambda: 1000.0, wall_clock=lambda: NOW, cache={},
+            bankroll=Decimal("20"))
+        sig = big["signal"]
+        self.assertIsNotNone(sig, big["reason"])
+        self.assertEqual(big["bankroll_usdt"], 20.0)
+        self.assertEqual(big["risk_usdt"], 0.20)
+        self.assertEqual(sig["risk_cap_usdt"], 0.20)
+        self.assertGreater(sig["estimated_risk_usdt"], 0.05)
+        self.assertLessEqual(sig["estimated_risk_usdt"], 0.20)
+
+    def test_cache_separa_por_banca(self):
+        calls = []
+        cache = {}
+
+        def fake_scan():
+            calls.append(1)
+            return [_opp()], ["nota"], {"SOLUSDT": _rules()}
+
+        for bankroll in (Decimal("5"), Decimal("5.21"), Decimal("5.21")):
+            signal.run_signal_endpoint(
+                scan_fn=fake_scan, clock=lambda: 1000.0,
+                wall_clock=lambda: NOW, cache=cache, bankroll=bankroll)
+        # 5 e 5,21 são chaves distintas; repetição de 5,21 é cache.
+        self.assertEqual(len(calls), 2)

@@ -496,20 +496,29 @@ sem secret e sem nenhuma chamada assinada.
   > 3 ATR da média, RSI 1h extremo (> 78 comprando / < 22 vendendo),
   funding extremo (|funding| > 0,10%), volatilidade anormal no 1h
   ou timeframes em conflito.
-- Sinal completo para banca de **5 USDT**: símbolo, lado, score,
+- Banca atualizável todo dia via `?bankroll=NUMERO`
+  (ex.: `/api/signal?bankroll=5.21`; válido de 1 a 100000, aceita
+  vírgula; inválido devolve HTTP 400 sem chamar a Binance). Sem
+  parâmetro, padrão **5 USDT**. O risco acompanha: **1% da banca
+  informada**, margem máxima de 50% da banca e notional comum
+  máximo de 2x a banca; o JSON traz `bankroll_usdt` e
+  `risk_usdt`, e o cache de 4 minutos é separado por banca.
+- Sinal completo para a banca informada: símbolo, lado, score,
   preço atual, entrada a mercado com validade de 10 minutos, stop,
   alvo a 5R, distância do stop, alavancagem sugerida
   (≤ 5x comum, ETH ≤ 10x, BTC ≤ 20x só para o notional mínimo),
   margem isolada, notional, quantidade aproximada respeitando
   `minNotional`/`stepSize`/`tickSize`, motivos e avisos. Risco de
-  **1% da banca por sinal (0,05 USDT**, incluindo estimativa de
-  taxas) e alvo a **5R (RR 1:5)**; o JSON traz `risk_pct: 1` e
-  `rr: 5`. O teto de 0,05 nunca é furado: só emite se o notional
-  mínimo do contrato permitir risco total (stop + taxas estimadas
-  de 0,10% ida/volta) ≤ 0,05 — ex.: contrato comum de 5 USDT com
-  stop de até ~0,9% cabe; stop maior estoura e o sinal vem `null`
-  com o motivo, sem aumentar o risco escondido. BTC (notional
-  mínimo 50) e ETH (20) ficam fora na prática por isso.
+  **1% da banca por sinal** (0,05 USDT na banca padrão de 5,
+  incluindo estimativa de taxas) e alvo a **5R (RR 1:5)**; o JSON
+  traz `risk_pct: 1` e `rr: 5`. O teto de 1% nunca é furado: só
+  emite se o notional mínimo do contrato permitir risco total
+  (stop + taxas estimadas de 0,10% ida/volta) ≤ 1% da banca —
+  ex.: banca de 5, contrato comum de 5 USDT com stop de até
+  ~0,9% cabe; stop maior estoura e o sinal vem `null` com o
+  motivo, sem aumentar o risco escondido. BTC (notional mínimo
+  50) e ETH (20) ficam fora na prática com banca pequena; banca
+  maior pode viabilizá-los.
   `signal_id` determinístico (símbolo+lado+janela de 15 min) evita
   mandar o mesmo sinal duas vezes no chat.
 - Sem oportunidade que passe em tudo: `signal: null`, resumo do
